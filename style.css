@@ -973,6 +973,10 @@ p {
 .sale-product-card strong { font-size: 14px; }
 .sale-product-card small { color: var(--brand-muted); font-size: 12px; }
 .sale-product-card b { color: #b0520a; font-size: 13px; margin-top: auto; }
+.sale-selected-product .sale-section-heading { align-items: center; display: flex; gap: 14px; justify-content: space-between; }
+.sale-selected-product .jyaano-eyebrow { color: #00744a; font-size: 11px; font-weight: 700; letter-spacing: .07em; margin-bottom: 3px; text-transform: uppercase; }
+.sale-selected-product h3 { color: #123b2c; font-size: 21px; }
+.sale-selected-product button { margin: 0; min-height: 42px; white-space: nowrap; }
 .sale-entry-form { align-content: start; max-width: none; }
 .sale-add-button, .sale-complete-button { background: #006746; border-color: #006746; color: #fff; min-height: 46px; }
 .sale-add-button:hover, .sale-complete-button:hover { background: #00543b; border-color: #00543b; }
