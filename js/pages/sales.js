@@ -8,6 +8,7 @@ import { logAppError, toUserMessage } from "../utils/errorUtils.js";
 import { hasPermission } from "../services/authService.js";
 import { fetchPrinterBridgeStatus } from "../services/printerBridgeService.js";
 import { LEGACY_SALE_PAYMENT_METHODS } from "../services/legacySalePayment.js";
+import { buildProvisionalCartLine, supportsProvisionalSaleDetails } from "../services/provisionalSaleContract.mjs";
 import { sortProductsForPresentation } from "../utils/presentationSort.js";
 
 import { renderMptReceiptPage, renderWebSerialReceiptPage } from "../services/mptReceiptService.js";
@@ -67,6 +68,14 @@ function provisionalDetailsMatch(left, right) {
 function provisionalPackagingMatches(left, right) {
   return left?.baseUnit === right?.baseUnit && left?.bulkUnit === right?.bulkUnit && Number(left?.unitsPerBulk ?? 0) === Number(right?.unitsPerBulk ?? 0);
 }
+function provisionalCartPackaging(productId) {
+  return saleCart.find((item) => item.provisionalOpeningStock && item.productId === productId &&
+    item.provisionalDetails?.bulkUnit && Number.isSafeInteger(item.provisionalDetails?.unitsPerBulk))?.provisionalDetails || null;
+}
+function provisionalCartDetails(productId, saleUnit) {
+  return saleCart.find((item) => item.provisionalOpeningStock && item.productId === productId &&
+    item.provisionalDetails?.saleUnit === saleUnit)?.provisionalDetails || null;
+}
 function updateProvisionalPreview() {
   rememberProvisionalDraft();
   const preview = document.getElementById("provisionalConversionPreview");
@@ -78,7 +87,8 @@ function updateProvisionalPreview() {
 }
 function changeProvisionalSaleUnit() {
   rememberProvisionalDraft();
-  const saved = provisionalEligibility.detailsByUnit?.[provisionalDraft.saleUnit];
+  const saved = provisionalCartDetails(selectedProductId, provisionalDraft.saleUnit) ||
+    provisionalEligibility.detailsByUnit?.[provisionalDraft.saleUnit];
   if (saved?.unitPricePesewas) provisionalDraft.unitPrice = String(Number(saved.unitPricePesewas) / 100);
   const input = /** @type {HTMLInputElement|null} */ (document.getElementById("provisionalUnitPrice"));
   if (input && saved?.unitPricePesewas) input.value = provisionalDraft.unitPrice;
@@ -95,7 +105,7 @@ function renderProvisionalEntry(product, unresolvedCheckout) {
   const byUnit = provisionalEligibility.detailsByUnit || {};
   const chosenUnit = provisionalDraft.saleUnit || byUnit.bulk?.saleUnit || byUnit.base?.saleUnit || defaults.saleUnit || "base";
   const selectedDetails = byUnit[chosenUnit] || defaults;
-  const packaging = byUnit.bulk || byUnit.base || defaults;
+  const packaging = provisionalCartPackaging(product.id) || byUnit.bulk || byUnit.base || defaults;
   const draft = { baseUnit: packaging.baseUnit || "", saleUnit: chosenUnit, bulkUnit: packaging.bulkUnit || "", unitsPerBulk: packaging.unitsPerBulk || "", unitPrice: selectedDetails.unitPricePesewas ? Number(selectedDetails.unitPricePesewas) / 100 : "", quantity: "", ...provisionalDraft };
   const bulk = draft.saleUnit === "bulk";
   const conversion = bulk && Number.isInteger(Number(draft.unitsPerBulk)) && Number(draft.unitsPerBulk) > 0 && Number(draft.quantity) > 0
@@ -113,28 +123,30 @@ async function loadProvisionalEligibility(productId) {
   provisionalEligibility = { productId, loading: true, eligible: false, expectedRevision: 0, details: null };
   try {
     const result = /** @type {any} */ (await checkProvisionalOpeningStockEligibility(productId));
-    if (provisionalEligibility.productId === productId) provisionalEligibility = { productId, loading: false, eligible: result?.eligible === true, expectedRevision: Number(result?.expectedRevision || 0), details: result?.details || null, detailsByUnit: result?.detailsByUnit || {} };
+    if (provisionalEligibility.productId === productId) provisionalEligibility = { productId, loading: false, eligible: result?.eligible === true, expectedRevision: Number(result?.expectedRevision || 0), details: result?.details || null, detailsByUnit: result?.detailsByUnit || {}, contractVersion: Number(result?.contractVersion || 1) };
   } catch {
     if (provisionalEligibility.productId === productId) provisionalEligibility = { productId, loading: false, eligible: false, expectedRevision: 0, details: null };
   }
   if (app.getCurrentPage?.() === "sales") renderSales();
 }
 
-function provisionalPesewas(value) {
-  const amount = Number(value);
-  return Number.isFinite(amount) && amount > 0 && Math.round(amount * 100) === amount * 100 ? Math.round(amount * 100) : null;
-}
-
 function addProvisionalSaleCartItem() {
   rememberProvisionalDraft();
   const product = state.products.find((item) => item.id === selectedProductId);
-  const quantity = Number(provisionalDraft.quantity);
-  const saleUnit = provisionalDraft.saleUnit;
-  const details = { baseUnit: String(provisionalDraft.baseUnit || "").trim(), saleUnit, unitPricePesewas: provisionalPesewas(provisionalDraft.unitPrice) };
-  const bulkUnit = String(provisionalDraft.bulkUnit || "").trim(); const unitsPerBulk = Number(provisionalDraft.unitsPerBulk);
-  if (bulkUnit || provisionalDraft.unitsPerBulk) { details.bulkUnit = bulkUnit; details.unitsPerBulk = unitsPerBulk; }
-  if (!product || !provisionalEligibility.eligible || !Number.isInteger(quantity) || quantity < 1 || !details.baseUnit || !details.unitPricePesewas || (saleUnit === "bulk" && (!details.bulkUnit || !Number.isInteger(details.unitsPerBulk) || details.unitsPerBulk < 1)) || ((details.bulkUnit || details.unitsPerBulk) && (!details.bulkUnit || !Number.isInteger(details.unitsPerBulk) || details.unitsPerBulk < 1))) {
+  if (!product || !provisionalEligibility.eligible) {
     renderSales("Complete valid provisional unit, price, and quantity details before adding the sale."); return;
+  }
+  let payload;
+  try {
+    payload = buildProvisionalCartLine({ productId: product.id, quantity: provisionalDraft.quantity,
+      expectedRevision: provisionalEligibility.expectedRevision, draft: provisionalDraft });
+  } catch (error) {
+    renderSales(String(error?.message || "Complete valid provisional unit, price, and quantity details before adding the sale.")); return;
+  }
+  const { quantity, details } = payload;
+  const saleUnit = details.saleUnit;
+  if (!supportsProvisionalSaleDetails(provisionalEligibility.contractVersion || 1, details)) {
+    renderSales("This POS version requires the matching provisional-checkout Functions update before a sale with packaging can be added. No cart details were changed."); return;
   }
   if (saleCart.some((item) => !item.provisionalOpeningStock)) { renderSales("Provisional opening-stock items cannot be mixed with verified or approved-opening-stock items."); return; }
   const sameUnit = saleCart.find((item) => item.productId === product.id && item.saleUnit === saleUnit);
@@ -149,7 +161,10 @@ function addProvisionalSaleCartItem() {
     sameUnit.quantity += quantity;
   } else {
     if (saleCart.length >= 20) { renderSales("A provisional opening-stock sale supports up to 20 lines."); return; }
-    saleCart.push({ productId: product.id, quantity, saleUnit, unit: saleUnit === "bulk" ? details.bulkUnit : details.baseUnit, provisionalOpeningStock: true, provisionalDetails: details, provisionalExpectedRevision: provisionalEligibility.expectedRevision });
+    saleCart.push({ productId: payload.productId, quantity, saleUnit,
+      unit: saleUnit === "bulk" ? details.bulkUnit : details.baseUnit,
+      provisionalOpeningStock: true, provisionalDetails: details,
+      provisionalExpectedRevision: payload.expectedRevision });
   }
   provisionalDraft = {};
   salesNotice = `${product.name} ${saleUnit === "bulk" ? details.bulkUnit : details.baseUnit} line added to the cart.`;
