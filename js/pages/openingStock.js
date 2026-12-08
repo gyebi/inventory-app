@@ -47,10 +47,12 @@ function renderOpeningStock(error = "") {
 }
 
 function renderProvisionalReview(entry) {
-  const latest = entry.latest || {};
+  const detailsByUnit = entry.latestByUnit || (entry.latest?.saleUnit ? { [entry.latest.saleUnit]: entry.latest } : {});
+  const latest = entry.latest || detailsByUnit.bulk || detailsByUnit.base || {};
   const prefix = `review-${entry.productId}`;
   const product = state.products.find((item) => item.id === entry.productId);
-  return `<div class="card"><strong>${escapeHtml(product?.name || entry.productId)}</strong><p class="field-hint">Revision ${Number(entry.revision || 0)} · entered by ${escapeHtml(latest?.enteredBy?.fullName || entry.latestEnteredBy?.fullName || "staff")} · ${escapeHtml(latest.saleUnit || "base")} at ${escapeHtml(String(Number(latest.unitPricePesewas || 0) / 100))} GHS.</p>
+  const linePrices = [detailsByUnit.base && `Base: ${Number(detailsByUnit.base.unitPricePesewas || 0) / 100} GHS`, detailsByUnit.bulk && `Bulk: ${Number(detailsByUnit.bulk.unitPricePesewas || 0) / 100} GHS`].filter(Boolean).join(" · ");
+  return `<div class="card"><strong>${escapeHtml(product?.name || entry.productId)}</strong><p class="field-hint">Revision ${Number(entry.revision || 0)} · entered by ${escapeHtml(latest?.enteredBy?.fullName || entry.latestEnteredBy?.fullName || "staff")} · ${escapeHtml(linePrices || `${latest.saleUnit || "base"} at ${Number(latest.unitPricePesewas || 0) / 100} GHS`)}.</p>
     <div class="form-row"><label>Base unit<input id="${prefix}-base" value="${escapeHtml(latest.baseUnit || "")}"></label></div>
     <div class="form-row"><label>Sale unit<select id="${prefix}-unit"><option value="base" ${latest.saleUnit !== "bulk" ? "selected" : ""}>Base</option><option value="bulk" ${latest.saleUnit === "bulk" ? "selected" : ""}>Bulk</option></select></label></div>
     <div class="form-row"><label>Bulk unit<input id="${prefix}-bulk" value="${escapeHtml(latest.bulkUnit || "")}"></label></div>
@@ -92,7 +94,8 @@ async function reviewProvisional(productId, expectedRevision, decision) {
   const prefix = `review-${productId}`;
   const saleUnit = inputValue(`${prefix}-unit`);
   const details = { baseUnit: inputValue(`${prefix}-base`).trim(), saleUnit, unitPricePesewas: pesewas(inputValue(`${prefix}-price`)) };
-  if (saleUnit === "bulk") { details.bulkUnit = inputValue(`${prefix}-bulk`).trim(); details.unitsPerBulk = Number(inputValue(`${prefix}-conversion`)); }
+  const bulkUnit = inputValue(`${prefix}-bulk`).trim(); const unitsPerBulk = Number(inputValue(`${prefix}-conversion`));
+  if (saleUnit === "bulk" || bulkUnit || inputValue(`${prefix}-conversion`)) { details.bulkUnit = bulkUnit; details.unitsPerBulk = unitsPerBulk; }
   const payload = { productId, expectedRevision, decision, details };
   if (decision === "approve") { payload.approvedBasePricePesewas = pesewas(inputValue(`${prefix}-approved-base`)); payload.approvedBulkPricePesewas = pesewas(inputValue(`${prefix}-approved-bulk`)); }
   try { await call("reviewProvisionalOpeningStockProduct", payload); message = decision === "approve" ? "Setup approved. Physical count is still required before normal stock-controlled checkout." : "Correction saved as a new provisional revision."; renderOpeningStock(); } catch (error) { renderOpeningStock(toUserMessage(error, "Unable to review provisional details.")); }
