@@ -115,7 +115,7 @@ async function sendReceiptToMptPrinter(sale) {
     businessName: RECEIPT_BUSINESS_NAME,
 
     businessAddress: "P. O. Box ...",
-    businessPhone: "+233-000-000-0000",
+    businessPhone: "0241510968",
     businessEmail: "kay-flowent@gmail.com",
 
     receiptId: formatReceiptReference(sale),
