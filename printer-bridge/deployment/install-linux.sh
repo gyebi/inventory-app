@@ -62,6 +62,7 @@ validate_platform() {
 validate_project() {
   [[ -d "$PROJECT_DIR" && "$PROJECT_DIR" != *$'\n'* && "$PROJECT_DIR" != *$'\r'* ]] || die "Invalid project directory."
   require_file "$PROJECT_DIR/printer-bridge/server.js"
+  require_file "$PROJECT_DIR/shared/receiptContent.cjs"
   require_file "$SCRIPT_DIR/inventory-rfcomm-bind"
   require_file "$SCRIPT_DIR/inventory-rfcomm.service"
   require_file "$SCRIPT_DIR/inventory-printer.service"
