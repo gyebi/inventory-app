@@ -155,7 +155,7 @@ function createTestReceipt() {
   return {
     businessName: "Kay-Flo Enterprise",
     businessAddress: "P. O. Box ...",
-    businessPhone: "+233-000-000-0000",
+    businessPhone: "0241510968",
     businessEmail: "kay-flowent@gmail.com",
     receiptId: "TEST-001",
     date: new Date().toLocaleString(),
@@ -170,9 +170,17 @@ function createTestReceipt() {
       },
     ],
     tax: {
-      enabled: false,
+      enabled: true,
+      subtotal: 10,
+      nhilRate: 2.5,
+      nhilAmount: 0.25,
+      getfundRate: 2.5,
+      getfundAmount: 0.25,
+      vatRate: 15,
+      vatAmount: 1.5,
+      taxAmount: 2,
     },
-    totalAmount: 10,
+    totalAmount: 12,
   };
 }
 
