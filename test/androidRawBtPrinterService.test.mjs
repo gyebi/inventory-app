@@ -43,8 +43,8 @@ test("Android receipt retains items, taxes, reference and total without mutating
   const payload = decode(buildAndroidRawBtIntent(input));
 
   for (const expected of [
-    "Kay-Flo Enterprise", "Bottle", "Ghs 6.00",
-    "NHIL", "GETFund", "VAT", "Ghs 7.20",
+    "Kay-Flo Enterprise", "Tel: 0241510968", "Bottle", "GHS 6.00",
+    "NHIL", "GETFund", "VAT", "GHS 7.20",
     "SEC-1234567890AB", "Demo Cashier"
   ]) {
     assert.ok(payload.includes(expected), expected);

@@ -1,0 +1,216 @@
+const RECEIPT_BUSINESS = Object.freeze({
+  name: "Kay-Flo Enterprise",
+  address: "P. O. Box ...",
+  phone: "0241510968",
+  email: "kay-flowent@gmail.com",
+});
+
+function cleanText(value, fallback = "") {
+  const text = String(value ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\r\n\t\x00-\x1f\x7f]/g, " ")
+    .replace(/[^\x20-\x7e]/g, "?")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return text || fallback;
+}
+
+function amount(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : 0;
+}
+
+function formatCurrency(value) {
+  return `GHS ${amount(value).toFixed(2)}`;
+}
+
+function formatQuantity(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "0";
+  return Number.isInteger(number) ? String(number) : String(number);
+}
+
+function formatTaxRate(value) {
+  return `${amount(value).toFixed(1)}%`;
+}
+
+function formatReceiptReference(saleOrId) {
+  const rawId = typeof saleOrId === "object" && saleOrId !== null
+    ? saleOrId.id
+    : saleOrId;
+  const id = cleanText(rawId);
+  const secureSale = /^SEC-([a-f0-9]+)$/i.exec(id);
+
+  return secureSale
+    ? `SEC-${secureSale[1].slice(0, 12).toUpperCase()}`
+    : (id || "N/A");
+}
+
+function formatReceiptDateTime(value) {
+  if (!value) return "N/A";
+
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime())
+    ? cleanText(value, "N/A")
+    : parsed.toLocaleString();
+}
+
+function getTaxBreakdown(sale = {}) {
+  const breakdown = sale.tax || sale.taxBreakdown || {};
+
+  return {
+    subtotal: amount(sale.subtotalAmount ?? breakdown.subtotal ?? sale.totalAmount),
+    vatRate: amount(breakdown.vatRate ?? sale.taxSettingsSnapshot?.vatRate),
+    nhilRate: amount(breakdown.nhilRate ?? sale.taxSettingsSnapshot?.nhilRate),
+    getfundRate: amount(breakdown.getfundRate ?? sale.taxSettingsSnapshot?.getfundRate),
+    vatAmount: amount(breakdown.vatAmount),
+    nhilAmount: amount(breakdown.nhilAmount),
+    getfundAmount: amount(breakdown.getfundAmount),
+    taxAmount: amount(breakdown.taxAmount),
+    enabled: breakdown.enabled !== false,
+  };
+}
+
+function getCashierName(sale = {}) {
+  return cleanText(
+    sale.cashier ?? sale.createdBy?.fullName ?? sale.createdBy?.username ?? sale.user,
+    "Unknown"
+  );
+}
+
+function createReceiptContent(sale = {}) {
+  const items = Array.isArray(sale.items) ? sale.items.slice(0, 100) : [];
+  const receiptId = sale.receiptId
+    ? cleanText(sale.receiptId, "N/A")
+    : formatReceiptReference(sale);
+
+  return {
+    business: RECEIPT_BUSINESS,
+    receiptId,
+    date: cleanText(sale.date ?? formatReceiptDateTime(sale.createdAt), "N/A"),
+    cashier: getCashierName(sale),
+    items: items.map((item = {}) => ({
+      name: cleanText(item.name, "Item"),
+      quantity: formatQuantity(item.quantity),
+      unit: cleanText(item.unitLabel ?? item.unit),
+      unitPrice: amount(item.unitPrice),
+      total: amount(item.total),
+    })),
+    tax: getTaxBreakdown(sale),
+    totalAmount: amount(sale.totalAmount),
+  };
+}
+
+function getLineWidth(paperWidthMm) {
+  return Number(paperWidthMm) >= 80 ? 48 : 32;
+}
+
+function wrapText(value, lineWidth) {
+  const text = cleanText(value);
+  const width = Math.max(1, Number(lineWidth) || getLineWidth());
+  if (!text) return [""];
+
+  const lines = [];
+  let line = "";
+
+  for (const word of text.split(/\s+/)) {
+    if (word.length > width) {
+      if (line) lines.push(line);
+      line = "";
+      for (let index = 0; index < word.length; index += width) {
+        lines.push(word.slice(index, index + width));
+      }
+    } else if (!line) {
+      line = word;
+    } else if (line.length + word.length + 1 <= width) {
+      line += ` ${word}`;
+    } else {
+      lines.push(line);
+      line = word;
+    }
+  }
+
+  if (line) lines.push(line);
+  return lines;
+}
+
+function center(text, lineWidth) {
+  return wrapText(text, lineWidth)
+    .map((line) => " ".repeat(Math.floor((lineWidth - line.length) / 2)) + line)
+    .join("\n");
+}
+
+function leftRight(left, right, lineWidth) {
+  const rightText = cleanText(right);
+  if (rightText.length > lineWidth - 2) {
+    return [...wrapText(left, lineWidth), ...wrapText(rightText, lineWidth)].join("\n");
+  }
+
+  const leftLines = wrapText(left, Math.max(1, lineWidth - rightText.length - 1));
+  const finalLeft = leftLines.pop() || "";
+  const spaces = Math.max(1, lineWidth - finalLeft.length - rightText.length);
+  return [...leftLines, finalLeft + " ".repeat(spaces) + rightText].join("\n");
+}
+
+function buildReceiptText(source = {}, { paperWidthMm = 58 } = {}) {
+  const receipt = createReceiptContent(source);
+  const lineWidth = getLineWidth(paperWidthMm);
+  const lines = [
+    center(receipt.business.name, lineWidth),
+    center(receipt.business.address, lineWidth),
+    center(`Tel: ${receipt.business.phone}`, lineWidth),
+    center(receipt.business.email, lineWidth),
+    center("SALES RECEIPT", lineWidth),
+    "-".repeat(lineWidth),
+    "Receipt:",
+    ...wrapText(receipt.receiptId, lineWidth),
+    leftRight("Date:", receipt.date, lineWidth),
+    leftRight("Cashier:", receipt.cashier, lineWidth),
+    "-".repeat(lineWidth),
+  ];
+
+  for (const item of receipt.items) {
+    lines.push(...wrapText(item.name, lineWidth));
+    lines.push(leftRight(
+      `${item.quantity}${item.unit ? ` ${item.unit}` : ""} x ${item.unitPrice.toFixed(2)}`,
+      formatCurrency(item.total),
+      lineWidth
+    ));
+  }
+
+  lines.push("-".repeat(lineWidth));
+
+  if (receipt.tax.enabled) {
+    lines.push(leftRight("Subtotal", formatCurrency(receipt.tax.subtotal), lineWidth));
+    lines.push(leftRight(`NHIL ${formatTaxRate(receipt.tax.nhilRate)}`, formatCurrency(receipt.tax.nhilAmount), lineWidth));
+    lines.push(leftRight(`GETFund ${formatTaxRate(receipt.tax.getfundRate)}`, formatCurrency(receipt.tax.getfundAmount), lineWidth));
+    lines.push(leftRight(`VAT ${formatTaxRate(receipt.tax.vatRate)}`, formatCurrency(receipt.tax.vatAmount), lineWidth));
+    lines.push(leftRight("Total Tax", formatCurrency(receipt.tax.taxAmount), lineWidth));
+  }
+
+  lines.push(
+    "=".repeat(lineWidth),
+    leftRight("TOTAL", formatCurrency(receipt.totalAmount), lineWidth),
+    "=".repeat(lineWidth),
+    "",
+    center("Thank you for your business.", lineWidth),
+    "",
+    "",
+    ""
+  );
+
+  return lines.join("\n");
+}
+
+module.exports = {
+  RECEIPT_BUSINESS,
+  cleanText,
+  createReceiptContent,
+  formatCurrency,
+  formatReceiptReference,
+  formatReceiptDateTime,
+  getLineWidth,
+  buildReceiptText,
+};

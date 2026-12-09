@@ -8,9 +8,9 @@ test("receipt uses the immutable server bulk-unit label rather than the canonica
     items: [{ name: "Synthetic Water", quantity: 1, unit: "bulk", unitLabel: "Carton", unitPrice: 60, total: 60 }],
     taxBreakdown: { subtotal: 60, enabled: true, nhilRate: 2.5, getfundRate: 2.5, vatRate: 15, nhilAmount: 1.5, getfundAmount: 1.5, vatAmount: 9, taxAmount: 12, totalAmount: 72 }
   });
-  assert.match(text, /Synthetic Water x1 Carton/);
-  assert.doesNotMatch(text, /Synthetic Water x1 bulk/);
-  assert.match(text, /TOTAL: Ghs 72\.00/);
+  assert.match(text, /Synthetic Water\n1 Carton x 60\.00/);
+  assert.doesNotMatch(text, /1 bulk x/);
+  assert.match(text, /TOTAL\s+GHS 72\.00/);
 });
 
 test("secure sale receipts display a compact reference without changing legacy IDs", () => {
@@ -19,5 +19,5 @@ test("secure sale receipts display a compact reference without changing legacy I
   assert.equal(formatReceiptReference(secureId), "SEC-61136997EDB1");
   assert.equal(formatReceiptReference("legacy-sale-1234567890"), "legacy-sale-1234567890");
   assert.equal(formatReceiptReference({}), "N/A");
-  assert.match(generateReceiptText({ id: secureId, items: [], totalAmount: 0 }), /RECEIPT REF: SEC-61136997EDB1/);
+  assert.match(generateReceiptText({ id: secureId, items: [], totalAmount: 0 }), /Receipt:\nSEC-61136997EDB1/);
 });

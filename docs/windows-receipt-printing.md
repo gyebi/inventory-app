@@ -31,6 +31,8 @@ $env:INVENTORY_ALLOWED_ORIGINS = "https://inventory-app-19d04.web.app,http://127
 
 Keep the terminal open while testing. A production installation should run this command through an account-scoped startup mechanism only after a manual test succeeds. Do not run it as a different service account unless that account has the same printer visibility and print permission.
 
+The Windows bridge/helper is local software, not Firebase Hosting content. A Hosting deployment does **not** update a helper that is already installed on a Windows PC. Update the local helper or project checkout with the complete approved revision (including `shared/receiptContent.cjs`), restart the bridge, and perform a physical test print during an approved maintenance window.
+
 ## Preflight diagnostics
 
 Run these commands before configuring the app:

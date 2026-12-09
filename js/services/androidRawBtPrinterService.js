@@ -1,7 +1,6 @@
 import { generateReceiptText } from "./receiptService.js";
 
 export const ANDROID_RAWBT_OUTPUT_MODE = "android-rawbt";
-const LINE_WIDTH = 32;
 const MAX_INTENT_LENGTH = 16000;
 
 function cleanField(value) {
@@ -20,31 +19,6 @@ function cleanField(value) {
     .join("")
     .replace(/[^\x20-\x7e]/g, "?")
     .trim();
-}
-
-function wrapLine(line) {
-  const words = line.trim().split(/\s+/);
-  const lines = [];
-  let current = "";
-
-  for (const word of words) {
-    if (word.length > LINE_WIDTH) {
-      if (current) lines.push(current);
-      current = "";
-      for (let i = 0; i < word.length; i += LINE_WIDTH) {
-        lines.push(word.slice(i, i + LINE_WIDTH));
-      }
-    } else if (!current) {
-      current = word;
-    } else if (current.length + word.length + 1 <= LINE_WIDTH) {
-      current += " " + word;
-    } else {
-      lines.push(current);
-      current = word;
-    }
-  }
-  if (current) lines.push(current);
-  return lines.join("\n");
 }
 
 export function buildAndroidRawBtIntent(sale) {
@@ -86,14 +60,14 @@ export function buildAndroidRawBtIntent(sale) {
         ...item,
         name: cleanField(item.name),
         unit: cleanField(item.unit),
-        unitLabel: cleanField(item.unitLabel),
+        unitLabel: cleanField(item.unitLabel) || cleanField(item.unit),
         unitPrice: amount(item.unitPrice),
         total: amount(item.total)
       };
     })
   };
 
-  const text = generateReceiptText(safeSale)
+  const text = generateReceiptText(safeSale, { paperWidthMm: 58 })
     .replace(/\r/g, "")
     .split("")
     .filter((character) => {
@@ -104,9 +78,6 @@ export function buildAndroidRawBtIntent(sale) {
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^\x20-\x7e\n]/g, "?")
-    .split("\n")
-    .map(wrapLine)
-    .join("\n")
     .trimEnd();
 
   // Initialize the printer, print text, then feed just three line breaks.
