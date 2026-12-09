@@ -170,9 +170,17 @@ function createTestReceipt() {
       },
     ],
     tax: {
-      enabled: false,
+      enabled: true,
+      subtotal: 10,
+      nhilRate: 2.5,
+      nhilAmount: 0.25,
+      getfundRate: 2.5,
+      getfundAmount: 0.25,
+      vatRate: 15,
+      vatAmount: 1.5,
+      taxAmount: 2,
     },
-    totalAmount: 10,
+    totalAmount: 12,
   };
 }
 

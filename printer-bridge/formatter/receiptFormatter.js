@@ -141,35 +141,37 @@ function buildReceipt(receipt) {
       )
     );
 
-    if (Number(receipt.tax.nhilAmount) > 0) {
-      lines.push(
-        leftRight(
-          `NHIL ${Number(receipt.tax.nhilRate || 0).toFixed(1)}%`,
-          money(receipt.tax.nhilAmount),
-          lineWidth
-        )
-      );
-    }
+    lines.push(
+      leftRight(
+        `NHIL ${Number(receipt.tax.nhilRate || 0).toFixed(1)}%`,
+        money(receipt.tax.nhilAmount),
+        lineWidth
+      )
+    );
 
-    if (Number(receipt.tax.getfundAmount) > 0) {
-      lines.push(
-        leftRight(
-          `GETFund ${Number(receipt.tax.getfundRate || 0).toFixed(1)}%`,
-          money(receipt.tax.getfundAmount),
-          lineWidth
-        )
-      );
-    }
+    lines.push(
+      leftRight(
+        `GETFund ${Number(receipt.tax.getfundRate || 0).toFixed(1)}%`,
+        money(receipt.tax.getfundAmount),
+        lineWidth
+      )
+    );
 
-    if (Number(receipt.tax.vatAmount) > 0) {
-      lines.push(
-        leftRight(
-          `VAT ${Number(receipt.tax.vatRate || 0).toFixed(1)}%`,
-          money(receipt.tax.vatAmount),
-          lineWidth
-        )
-      );
-    }
+    lines.push(
+      leftRight(
+        `VAT ${Number(receipt.tax.vatRate || 0).toFixed(1)}%`,
+        money(receipt.tax.vatAmount),
+        lineWidth
+      )
+    );
+
+    lines.push(
+      leftRight(
+        "Total Tax",
+        money(receipt.tax.taxAmount),
+        lineWidth
+      )
+    );
   }
 
   lines.push("=".repeat(lineWidth));

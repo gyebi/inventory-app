@@ -139,6 +139,7 @@ async function sendReceiptToMptPrinter(sale) {
       getfundAmount: tax.getfundAmount,
       vatRate: tax.vatRate,
       vatAmount: tax.vatAmount,
+      taxAmount: tax.taxAmount,
     },
 
     totalAmount: Number(sale.totalAmount || 0),
