@@ -1,6 +1,7 @@
 import receiptContent from "../../shared/receiptContent.cjs";
 import {
   fetchPrinterBridgeStatus,
+  PREPARED_RECEIPT_VERSION,
   printReceiptThroughBridge,
   testPrinterBridge,
 } from "./printerBridgeService.js";
@@ -17,8 +18,20 @@ function escapeHtml(value) {
     .replaceAll("'", "&#039;");
 }
 
+export function createLocalHelperReceiptJob(sale) {
+  const receipt = createReceiptContent(sale);
+
+  return {
+    version: PREPARED_RECEIPT_VERSION,
+    receiptId: receipt.receiptId,
+    // Local helpers receive the same already-wrapped 58mm text as all browser
+    // and direct-printer outputs. They only own the device transport.
+    text: buildReceiptText(receipt, { paperWidthMm: 58 }),
+  };
+}
+
 async function sendReceiptToMptPrinter(sale) {
-  return printReceiptThroughBridge(createReceiptContent(sale));
+  return printReceiptThroughBridge(createLocalHelperReceiptJob(sale));
 }
 
 async function getPrinterStatus() {

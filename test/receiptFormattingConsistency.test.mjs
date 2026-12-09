@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { buildAndroidRawBtIntent } from "../js/services/androidRawBtPrinterService.js";
-import { buildThermalReceiptMarkup } from "../js/services/mptReceiptService.js";
+import {
+  buildThermalReceiptMarkup,
+  createLocalHelperReceiptJob,
+} from "../js/services/mptReceiptService.js";
 import {
   buildReceiptMarkup,
   generateReceiptText,
@@ -76,6 +79,7 @@ test("every receipt output uses the Linux 58mm content, layout, and business pho
   const expected = generateReceiptText(sale, { paperWidthMm: 58 });
   const linux = buildReceipt({ ...sale, paperWidthMm: 58 });
   const rawBt = decodeRawBt(buildAndroidRawBtIntent(sale));
+  const localHelper = createLocalHelperReceiptJob(sale);
   const port = createWebSerialPort();
   const webSerial = createWebSerialPrinter({
     serial: {
@@ -92,8 +96,10 @@ test("every receipt output uses the Linux 58mm content, layout, and business pho
   assert.equal(linux, expected);
   assert.equal(rawBt, `\x1b\x40${expected.trimEnd()}\n\n\n`);
   assert.equal(webSerialText, `\x1b\x40${expected.trimEnd()}\n\n\n`);
+  assert.equal(localHelper.text, expected);
+  assert.equal(localHelper.version, "receipt-content-v1");
 
-  for (const output of [expected, linux, rawBt, webSerialText]) {
+  for (const output of [expected, linux, rawBt, webSerialText, localHelper.text]) {
     assert.match(output, /Tel: 0241510968/);
     assert.match(output, /SEC-61136997EDB1/);
     assert.match(output, /Ama Cashier/);
