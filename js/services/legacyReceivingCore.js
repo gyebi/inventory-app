@@ -20,11 +20,66 @@ export function calculateLegacyReceivedQuantity(details = {}) {
   return { bulkQuantityReceived: bulkQuantity, looseBaseQuantityReceived: looseQuantity, unitsPerBulk: conversion, bulkBaseQuantity, quantityReceived };
 }
 
-export function applyInitialLegacySellingPrice(product, receipt, unitsPerBulk, now = () => new Date().toISOString()) {
-  if (!product || Number(receipt?.unitSellingPrice || 0) <= 0 || Number(product.sellingPrice || 0) > 0) return false;
-  product.sellingPrice = Number(receipt.unitSellingPrice);
-  product.bulkSellingPrice = Number(receipt.unitSellingPrice) * unitsPerBulk;
-  product.sellingPriceEffectiveDate = receipt.purchaseDate || receipt.receivedAt || now();
-  product.sellingPriceUpdatedAt = receipt.receivedAt || receipt.purchaseDate || now();
-  return true;
+function storedPositivePrice(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) && amount > 0 ? amount : null;
+}
+
+export function isLegacyBulkPricingEnabled(product = {}) {
+  if (product?.bulkEnabled === false) return false;
+  if (product?.bulkEnabled === true) return true;
+
+  // Products created before bulkEnabled was introduced are bulk-capable only
+  // when their existing packaging details say so.
+  return Boolean(String(product?.bulkUnit || "").trim()) &&
+    Number.isSafeInteger(Number(product?.unitsPerBulk)) && Number(product.unitsPerBulk) > 0;
+}
+
+export function parseLegacyInitialSellingPrice(value) {
+  const normalized = String(value ?? "").trim();
+  if (!normalized || !/^\d+(?:\.\d{1,2})?$/.test(normalized)) return null;
+  const [whole, fraction = ""] = normalized.split(".");
+  const pesewas = Number(whole) * 100 + Number((fraction + "00").slice(0, 2));
+  return Number.isSafeInteger(pesewas) && pesewas > 0 ? pesewas / 100 : null;
+}
+
+function resolveMissingPrice(candidates, label) {
+  const supplied = candidates.filter((value) => String(value ?? "").trim() !== "");
+  if (!supplied.length) throw new RangeError(`Enter a selling price per ${label}.`);
+
+  const prices = supplied.map(parseLegacyInitialSellingPrice);
+  if (prices.some((price) => price === null)) {
+    throw new RangeError(`Enter a positive selling price per ${label} with at most two decimal places.`);
+  }
+  if (new Set(prices).size > 1) {
+    throw new RangeError(`Repeated product lines must use the same initial selling price per ${label}.`);
+  }
+  return prices[0];
+}
+
+/**
+ * Resolves independently-entered legacy price initialisation values. Existing
+ * values always win; this makes the result safe to use against a fresh product
+ * snapshot inside a Firestore transaction.
+ */
+export function resolveLegacyPriceInitialization(product = {}, candidates = []) {
+  const basePrice = storedPositivePrice(product.sellingPrice);
+  const bulkEnabled = isLegacyBulkPricingEnabled(product);
+  const bulkPrice = bulkEnabled ? storedPositivePrice(product.bulkSellingPrice) : null;
+  const baseUnit = String(product.baseUnit || "base unit").trim() || "base unit";
+  const bulkUnit = String(product.bulkUnit || "bulk unit").trim() || "bulk unit";
+  const baseCandidates = candidates.map((candidate) => candidate?.baseSellingPrice);
+  const bulkCandidates = candidates.map((candidate) => candidate?.bulkSellingPrice);
+  const resolvedBasePrice = basePrice ?? resolveMissingPrice(baseCandidates, baseUnit);
+  const resolvedBulkPrice = bulkEnabled
+    ? (bulkPrice ?? resolveMissingPrice(bulkCandidates, bulkUnit))
+    : null;
+
+  return {
+    basePrice: resolvedBasePrice,
+    bulkPrice: resolvedBulkPrice,
+    bulkEnabled,
+    initializedBasePrice: basePrice === null,
+    initializedBulkPrice: bulkEnabled && bulkPrice === null
+  };
 }

@@ -14,6 +14,7 @@ import {
 } from "firebase/firestore";
 import { createAppError, ERROR_FLAGS, normalizeFirebaseError } from "../utils/errorUtils.js";
 import { getClientWritableQuantityProjection } from "./authoritativeInventory.js";
+import { resolveLegacyPriceInitialization } from "./legacyReceivingCore.js";
 
 const productsCollection = collection(db, "products");
 const salesCollection = collection(db, "sales");
@@ -284,44 +285,93 @@ export async function receiveStockInCloudTransaction({
 
 export async function receivePurchaseInCloudTransaction({ lines = [] }) {
   await assertLegacyStockWriteAllowed();
-  const batch = writeBatch(db);
-  const savedLines = [];
-
-  lines.forEach((line) => {
-    const productRef = doc(db, "products", line.productId);
-    const receiptRef = doc(stockReceiptsCollection);
-    const receivedQuantity = Number(line.quantityReceived || 0);
-
-    batch.update(productRef, {
-      quantity: increment(receivedQuantity),
-      updatedAt: serverTimestamp()
-    });
-
-    batch.set(receiptRef, {
-      ...line.receipt,
-      id: receiptRef.id,
-      productId: line.productId,
-      quantityReceived: receivedQuantity,
-      createdAt: serverTimestamp()
-    });
-
-    savedLines.push({
-      productId: line.productId,
-      quantityReceived: receivedQuantity,
-      receiptId: receiptRef.id,
-      batchId: line.receipt?.batchId
-    });
-  });
-
   try {
-    await batch.commit();
+    return await runTransaction(db, async (transaction) => {
+      const preparedLines = lines.map((line) => ({
+        ...line,
+        productId: String(line?.productId || "").trim(),
+        quantityReceived: Number(line?.quantityReceived || 0),
+        receiptRef: doc(stockReceiptsCollection)
+      }));
+      const linesByProduct = new Map();
+
+      for (const line of preparedLines) {
+        if (!line.productId || !Number.isFinite(line.quantityReceived) || line.quantityReceived < 1) {
+          throw createAppError("Each received line needs a product and a positive quantity.", {
+            code: "receive-stock/invalid-line",
+            source: ERROR_FLAGS.SOURCE_VALIDATION
+          });
+        }
+        const grouped = linesByProduct.get(line.productId) || [];
+        grouped.push(line);
+        linesByProduct.set(line.productId, grouped);
+      }
+
+      const productEntries = [...linesByProduct.keys()].map((productId) => ({ productId, ref: doc(db, "products", productId) }));
+      const snapshots = await Promise.all(productEntries.map(async ({ productId, ref }) => ({ productId, ref, snapshot: await transaction.get(ref) })));
+      const pricingByProduct = new Map();
+
+      for (const { productId, ref, snapshot } of snapshots) {
+        if (!snapshot.exists()) {
+          throw createAppError("This product could not be found in Firestore. Refresh inventory and try again.", {
+            code: "firestore/product-not-found",
+            source: ERROR_FLAGS.SOURCE_FIRESTORE
+          });
+        }
+
+        const product = snapshot.data() || {};
+        let pricing;
+        try {
+          pricing = resolveLegacyPriceInitialization(
+            product,
+            linesByProduct.get(productId).map((line) => line.priceInitialization || {})
+          );
+        } catch (error) {
+          throw createAppError(error.message, {
+            code: "receive-stock/invalid-price-initialization",
+            source: ERROR_FLAGS.SOURCE_VALIDATION
+          });
+        }
+
+        const quantityReceived = linesByProduct.get(productId)
+          .reduce((total, line) => total + line.quantityReceived, 0);
+        const update = { quantity: increment(quantityReceived), updatedAt: serverTimestamp() };
+        if (pricing.initializedBasePrice) update.sellingPrice = pricing.basePrice;
+        if (pricing.initializedBulkPrice) update.bulkSellingPrice = pricing.bulkPrice;
+        if (pricing.initializedBasePrice || pricing.initializedBulkPrice) {
+          update.sellingPriceEffectiveDate = new Date().toISOString();
+          update.sellingPriceUpdatedAt = update.sellingPriceEffectiveDate;
+        }
+        transaction.update(ref, update);
+        pricingByProduct.set(productId, pricing);
+      }
+
+      const savedLines = preparedLines.map((line) => {
+        const pricing = pricingByProduct.get(line.productId);
+        transaction.set(line.receiptRef, {
+          ...line.receipt,
+          unitSellingPrice: pricing.basePrice,
+          id: line.receiptRef.id,
+          productId: line.productId,
+          quantityReceived: line.quantityReceived,
+          createdAt: serverTimestamp()
+        });
+        return {
+          productId: line.productId,
+          quantityReceived: line.quantityReceived,
+          receiptId: line.receiptRef.id,
+          batchId: line.receipt?.batchId,
+          sellingPrice: pricing.basePrice,
+          bulkSellingPrice: pricing.bulkPrice,
+          bulkPricingEnabled: pricing.bulkEnabled
+        };
+      });
+
+      return { lines: savedLines };
+    });
   } catch (error) {
     throw normalizeFirebaseError(error, "Unable to save the purchase to Firestore. Check your connection and try again.");
   }
-
-  return {
-    lines: savedLines
-  };
 }
 
 export async function submitSaleToCloudTransaction({

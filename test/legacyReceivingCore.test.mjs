@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyInitialLegacySellingPrice, calculateLegacyReceivedQuantity } from "../js/services/legacyReceivingCore.js";
+import {
+  calculateLegacyReceivedQuantity,
+  isLegacyBulkPricingEnabled,
+  parseLegacyInitialSellingPrice,
+  resolveLegacyPriceInitialization
+} from "../js/services/legacyReceivingCore.js";
 
 test("legacy receiving combines bulk and loose units once while blank fields remain zero", () => {
   assert.deepEqual(calculateLegacyReceivedQuantity({ bulkQuantityReceived: "2", looseBaseQuantityReceived: "3", unitsPerBulk: 12 }), {
@@ -13,20 +18,74 @@ test("legacy receiving combines bulk and loose units once while blank fields rem
   assert.throws(() => calculateLegacyReceivedQuantity({ bulkQuantityReceived: "-1", looseBaseQuantityReceived: "", unitsPerBulk: 12 }), /whole number/i);
 });
 
-test("legacy receiving initializes an unset selling price with the original receipt timestamps", () => {
-  const product = { sellingPrice: 0 };
-  const receipt = { unitSellingPrice: 6.5, purchaseDate: "2026-10-15T08:00", receivedAt: "2026-10-16T10:00" };
-  assert.equal(applyInitialLegacySellingPrice(product, receipt, 12), true);
-  assert.deepEqual(product, {
-    sellingPrice: 6.5,
-    bulkSellingPrice: 78,
-    sellingPriceEffectiveDate: "2026-10-15T08:00",
-    sellingPriceUpdatedAt: "2026-10-16T10:00"
+test("legacy receiving initializes base and bulk prices independently", () => {
+  const result = resolveLegacyPriceInitialization(
+    { baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12 },
+    [{ baseSellingPrice: "3", bulkSellingPrice: "32" }]
+  );
+
+  assert.deepEqual(result, {
+    basePrice: 3,
+    bulkPrice: 32,
+    bulkEnabled: true,
+    initializedBasePrice: true,
+    initializedBulkPrice: true
   });
 });
 
-test("legacy receiving does not replace an existing price", () => {
-  const product = { sellingPrice: 4, bulkSellingPrice: 48 };
-  assert.equal(applyInitialLegacySellingPrice(product, { unitSellingPrice: 6.5 }, 12), false);
-  assert.deepEqual(product, { sellingPrice: 4, bulkSellingPrice: 48 });
+test("legacy receiving initializes either missing price without deriving the other", () => {
+  assert.deepEqual(
+    resolveLegacyPriceInitialization(
+      { baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12, sellingPrice: 3 },
+      [{ bulkSellingPrice: "32" }]
+    ),
+    { basePrice: 3, bulkPrice: 32, bulkEnabled: true, initializedBasePrice: false, initializedBulkPrice: true }
+  );
+  assert.deepEqual(
+    resolveLegacyPriceInitialization(
+      { baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12, bulkSellingPrice: 32 },
+      [{ baseSellingPrice: "3" }]
+    ),
+    { basePrice: 3, bulkPrice: 32, bulkEnabled: true, initializedBasePrice: true, initializedBulkPrice: false }
+  );
+});
+
+test("legacy receiving preserves prices already set by another operation", () => {
+  const result = resolveLegacyPriceInitialization(
+    { baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12, sellingPrice: 4, bulkSellingPrice: 40 },
+    [{ baseSellingPrice: "3", bulkSellingPrice: "32" }]
+  );
+
+  assert.deepEqual(result, {
+    basePrice: 4,
+    bulkPrice: 40,
+    bulkEnabled: true,
+    initializedBasePrice: false,
+    initializedBulkPrice: false
+  });
+});
+
+test("legacy pricing supports old bulk products and excludes individual-only products", () => {
+  assert.equal(isLegacyBulkPricingEnabled({ bulkUnit: "Pack", unitsPerBulk: 12 }), true);
+  assert.equal(isLegacyBulkPricingEnabled({ bulkEnabled: false, bulkUnit: "Pack", unitsPerBulk: 12 }), false);
+  assert.deepEqual(
+    resolveLegacyPriceInitialization(
+      { baseUnit: "Bottle", bulkEnabled: false, sellingPrice: 3 },
+      [{ bulkSellingPrice: "32" }]
+    ),
+    { basePrice: 3, bulkPrice: null, bulkEnabled: false, initializedBasePrice: false, initializedBulkPrice: false }
+  );
+});
+
+test("legacy price initialization rejects invalid decimals and conflicting repeated-product prices", () => {
+  assert.equal(parseLegacyInitialSellingPrice("3.00"), 3);
+  assert.equal(parseLegacyInitialSellingPrice("3.001"), null);
+  assert.equal(parseLegacyInitialSellingPrice("0"), null);
+  assert.throws(
+    () => resolveLegacyPriceInitialization(
+      { baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12 },
+      [{ baseSellingPrice: "3", bulkSellingPrice: "32" }, { baseSellingPrice: "3.50", bulkSellingPrice: "32" }]
+    ),
+    /Repeated product lines/
+  );
 });
