@@ -2,7 +2,7 @@ import { receivePurchaseInCloudTransaction } from "../services/cloudProductServi
 import { isSecureSalesEnabled } from "../services/secureCheckoutService.js";
 import { getUnresolvedSecureReceive, submitSecureReceive } from "../services/secureReceivingService.js";
 import { parsePesewas, purchaseFromSecureReceiveAttempt } from "../services/secureReceivingCore.js";
-import { applyInitialLegacySellingPrice, calculateLegacyReceivedQuantity } from "../services/legacyReceivingCore.js";
+import { calculateLegacyReceivedQuantity, isLegacyBulkPricingEnabled, resolveLegacyPriceInitialization } from "../services/legacyReceivingCore.js";
 import { createAppError, ERROR_FLAGS, logAppError, toUserMessage } from "../utils/errorUtils.js";
 import { sortProductsForPresentation } from "../utils/presentationSort.js";
 
@@ -184,12 +184,7 @@ function renderPurchaseLine(index, line = {}, { locked, secureModeEnabled }) {
   const product = getProductById(line.productId);
   const bulkUnit = product?.bulkUnit || "bulk unit";
   const baseUnit = product?.baseUnit || "base unit";
-  const sellingPrice = secureModeEnabled ? "" : `
-    <div class="form-row">
-      <label for="lineUnitSellingPrice_${index}">Selling Price</label>
-      <input id="lineUnitSellingPrice_${index}" class="number-field line-unit-selling-price" type="number" min="0.01" step="0.01" value="${escapeHtml(line.unitSellingPrice || "")}" ${disabled}>
-    </div>
-  `;
+  const sellingPrice = secureModeEnabled ? "" : renderLegacySellingPriceFields(index, line, product, disabled);
 
   return `
     <div class="purchase-line card" data-line-index="${index}">
@@ -245,6 +240,47 @@ function renderPurchaseLine(index, line = {}, { locked, secureModeEnabled }) {
   `;
 }
 
+function renderLegacySellingPriceFields(index, line, product, disabled) {
+  const basePrice = storedPositivePrice(product?.sellingPrice);
+  const bulkEnabled = isLegacyBulkPricingEnabled(product);
+  const bulkPrice = bulkEnabled ? storedPositivePrice(product?.bulkSellingPrice) : null;
+  const baseUnit = escapeHtml(product?.baseUnit || "base unit");
+  const bulkUnit = escapeHtml(product?.bulkUnit || "bulk unit");
+  const priceField = ({ id, className, label, existingPrice, value }) => existingPrice
+    ? `
+      <div class="form-row">
+        <label for="${id}">${label}</label>
+        <input id="${id}" class="number-field" type="number" value="${existingPrice.toFixed(2)}" readonly aria-readonly="true">
+        <small class="field-hint">Existing price (read-only).</small>
+      </div>
+    `
+    : `
+      <div class="form-row">
+        <label for="${id}">${label}</label>
+        <input id="${id}" class="number-field ${className}" type="number" inputmode="decimal" min="0.01" step="0.01" value="${escapeHtml(value || "")}" ${disabled}>
+        <small class="field-hint">Set this missing price once. Enter a positive GH₵ amount with at most two decimal places.</small>
+      </div>
+    `;
+
+  return `
+    ${priceField({
+      id: `lineUnitSellingPrice_${index}`,
+      className: "line-unit-selling-price",
+      label: `Selling price per ${baseUnit} (GH₵)`,
+      existingPrice: basePrice,
+      value: line.unitSellingPrice
+    })}
+    ${bulkEnabled ? priceField({
+      id: `lineBulkSellingPrice_${index}`,
+      className: "line-bulk-selling-price",
+      label: `Selling price per ${bulkUnit} (GH₵)`,
+      existingPrice: bulkPrice,
+      value: line.bulkSellingPrice
+    }) : ""}
+    <small class="field-hint">Later selling-price changes belong in Price Changes.</small>
+  `;
+}
+
 function renderProductOptions(selectedProductId = "") {
   return sortProductsForPresentation(state.products)
     .map((product) => `<option value="${product.id}" ${product.id === selectedProductId ? "selected" : ""}>${escapeHtml(product.name)}</option>`)
@@ -269,8 +305,14 @@ function removePurchaseLine(indexToRemove) {
   renderReceiveStock("", { ...values, lines: lines.length ? lines : [createEmptyLine()] });
 }
 
-function handlePurchaseLineProductChange() {
-  updatePurchaseSummary();
+function handlePurchaseLineProductChange(index) {
+  const values = collectPurchaseValuesAndLines();
+  if (!values.lines[index]) return;
+  // A price draft belongs to the previously selected product. Re-render only
+  // for this selection change so text entry itself remains uninterrupted.
+  values.lines[index].unitSellingPrice = "";
+  values.lines[index].bulkSellingPrice = "";
+  renderReceiveStock("", values);
 }
 
 function updatePurchaseLineControls() {
@@ -307,7 +349,7 @@ function updatePurchaseSummary() {
         ${received.bulkQuantityReceived} ${escapeHtml(product.bulkUnit || "bulk unit")}(s) × ${received.unitsPerBulk} ${escapeHtml(product.baseUnit || "base unit")}(s) + ${received.looseBaseQuantityReceived} loose ${escapeHtml(product.baseUnit || "base unit")}(s) = ${received.quantityReceived} ${escapeHtml(product.baseUnit || "base unit")}(s)<br>
         Total landed cost: ${formatCurrency(totalLandedCost)}<br>
         Unit cost: ${formatCurrency(received.quantityReceived ? totalLandedCost / received.quantityReceived : 0)} = landed cost ÷ total base quantity
-        ${secureMode.enabled === false ? `<br>Selling price: ${formatCurrency(line.unitSellingPrice)}` : ""}
+        ${secureMode.enabled === false ? renderLegacyPricePreview(product, line) : ""}
       ` : "Choose a product to preview this line.";
     }
   });
@@ -320,6 +362,13 @@ function updatePurchaseSummary() {
       Total landed cost: ${formatCurrency(totalAmount)}
     `;
   }
+}
+
+function renderLegacyPricePreview(product, line) {
+  const base = line.unitSellingPrice || product?.sellingPrice;
+  const bulk = line.bulkSellingPrice || product?.bulkSellingPrice;
+  return `${base ? `<br>Base selling price: ${formatCurrency(base)}` : ""}` +
+    `${isLegacyBulkPricingEnabled(product) && bulk ? `<br>Bulk selling price: ${formatCurrency(bulk)}` : ""}`;
 }
 
 function setReceiveStockProcessing(isProcessing) {
@@ -429,7 +478,15 @@ async function saveLegacyPurchase(values, lines) {
   const totalAmount = receipts.reduce((sum, receipt) => sum + Number(receipt.totalLandedCost || 0), 0);
   const cloudResult = await withTimeout(
     receivePurchaseInCloudTransaction({
-      lines: receipts.map((receipt) => ({ productId: receipt.productId, quantityReceived: receipt.quantityReceived, receipt }))
+      lines: receipts.map((receipt, index) => ({
+        productId: receipt.productId,
+        quantityReceived: receipt.quantityReceived,
+        receipt,
+        priceInitialization: {
+          baseSellingPrice: lines[index].unitSellingPrice,
+          bulkSellingPrice: lines[index].bulkSellingPrice
+        }
+      }))
     }),
     CLOUD_SAVE_TIMEOUT_MS,
     "We could not confirm whether this purchase was saved. The form is retained. Do not submit it again automatically; check stock receipts or reconnect before deciding how to proceed."
@@ -453,8 +510,26 @@ function validatePurchase(values, lines, { requireSellingPrice }) {
     try { calculateLegacyReceivedQuantity({ ...line, unitsPerBulk: getUnitsPerBulk(getProductById(line.productId)) }); } catch (error) { return `${error.message} Line ${lineNumber}.`; }
     if (parsePesewas(getLinePurchaseCost(line)) === null) return `Enter a valid total purchase cost for line ${lineNumber}.`;
     if (parsePesewas(line.additionalExpenses, { blankAsZero: true }) === null) return `Enter valid additional expenses for line ${lineNumber}.`;
-    if (requireSellingPrice && (!Number.isFinite(Number(line.unitSellingPrice)) || Number(line.unitSellingPrice) <= 0)) return `Enter a valid unit selling price for line ${lineNumber}.`;
     if (line.expiryDate && isBatchExpired(line.expiryDate)) return `Expiry date on line ${lineNumber} cannot be in the past.`;
+  }
+
+  if (requireSellingPrice) {
+    const linesByProduct = new Map();
+    lines.forEach((line) => {
+      const grouped = linesByProduct.get(line.productId) || [];
+      grouped.push(line);
+      linesByProduct.set(line.productId, grouped);
+    });
+    for (const [productId, productLines] of linesByProduct) {
+      try {
+        resolveLegacyPriceInitialization(getProductById(productId), productLines.map((line) => ({
+          baseSellingPrice: line.unitSellingPrice,
+          bulkSellingPrice: line.bulkSellingPrice
+        })));
+      } catch (error) {
+        return `${error.message} ${getProductById(productId)?.name || "Selected product"}.`;
+      }
+    }
   }
 
   return "";
@@ -527,15 +602,20 @@ function buildLegacyReceipt(values, line, purchaseId) {
 function applyLegacyPurchaseLocally({ receipts, cloudLines = [] }) {
   receipts.forEach((receipt, index) => {
     const product = getProductById(receipt.productId);
-    const receiptId = cloudLines[index]?.receiptId || receipt.id;
+    const cloudLine = cloudLines[index];
+    const receiptId = cloudLine?.receiptId || receipt.id;
+    const savedReceipt = {
+      ...receipt,
+      ...(cloudLine?.sellingPrice ? { unitSellingPrice: cloudLine.sellingPrice } : {})
+    };
 
-    state.stock.push({ ...receipt, id: receipt.batchId, quantity: receipt.quantityReceived });
-    state.stockReceipts.push({ ...receipt, id: receiptId });
+    state.stock.push({ ...savedReceipt, id: receipt.batchId, quantity: receipt.quantityReceived });
+    state.stockReceipts.push({ ...savedReceipt, id: receiptId });
 
     if (!product) return;
     product.quantity = Number(product.quantity || 0) + receipt.quantityReceived;
-
-    applyInitialLegacySellingPrice(product, receipt, getUnitsPerBulk(product));
+    if (cloudLine?.sellingPrice) product.sellingPrice = cloudLine.sellingPrice;
+    if (cloudLine?.bulkPricingEnabled && cloudLine.bulkSellingPrice) product.bulkSellingPrice = cloudLine.bulkSellingPrice;
   });
 
   saveState();
@@ -566,7 +646,8 @@ function collectPurchaseLines() {
     totalPurchaseCost: line.querySelector(".line-total-purchase-cost")?.value || "",
     additionalExpenses: line.querySelector(".line-additional-expenses")?.value || "",
     expiryDate: line.querySelector(".line-expiry")?.value || "",
-    unitSellingPrice: line.querySelector(".line-unit-selling-price")?.value || ""
+    unitSellingPrice: line.querySelector(".line-unit-selling-price")?.value || "",
+    bulkSellingPrice: /** @type {HTMLInputElement | null} */ (line.querySelector(".line-bulk-selling-price"))?.value || ""
   }));
 }
 
@@ -590,7 +671,8 @@ function valuesFromUnresolvedAttempt(attempt) {
       totalPurchaseCost: formatPesewas(line.totalPurchaseCostPesewas ?? line.totalBulkCostPesewas),
       additionalExpenses: formatPesewas(line.additionalExpensesPesewas),
       expiryDate: line.expiryBusinessDate,
-      unitSellingPrice: ""
+      unitSellingPrice: "",
+      bulkSellingPrice: ""
     }))
   };
 }
@@ -604,6 +686,7 @@ function createEmptyLine() {
     totalPurchaseCost: "",
     additionalExpenses: "",
     unitSellingPrice: "",
+    bulkSellingPrice: "",
     expiryDate: ""
   };
 }
@@ -624,6 +707,11 @@ function isCreditLikePayment(status = "") {
 function getUnitsPerBulk(product) {
   const value = Number(product?.unitsPerBulk);
   return Number.isFinite(value) && value > 0 ? value : 1;
+}
+
+function storedPositivePrice(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) && amount > 0 ? amount : null;
 }
 
 function createPurchaseId() {
