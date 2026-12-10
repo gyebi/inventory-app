@@ -1,268 +1,82 @@
-import { savePriceChangeAndProductToCloud } from "../services/cloudProductService.js";
+import { saveAuthorizedPriceChange } from "../services/priceChangeService.js";
+import { buildPriceChangeRequest, formatPricePesewas, productPricePesewas, supportsBulkPriceChanges } from "../services/priceChangeCore.mjs";
 import { logAppError, toUserMessage } from "../utils/errorUtils.js";
 import { sortProductsForPresentation } from "../utils/presentationSort.js";
 
 const app = /** @type {any} */ (window).app;
 const { renderPage, saveState, state } = app;
+let draft = { productId: "", basePrice: "", bulkPrice: "", notes: "" };
+let pendingRequest = null;
+let saving = false;
 
-function renderSellingPriceChanges(error = "", success = "") {
-  const products = sortProductsForPresentation(state.products);
+function selectedProduct() { return state.products.find((product) => product.id === draft.productId) || null; }
+function priceSourceFor(product) {
+  const setup = (state.openingStockProducts || []).find((entry) => entry.productId === product?.id && entry.status === "unverified");
+  return setup ? { ...product, inventorySchemaVersion: 2, sellingPricePesewas: setup.basePricePesewas, bulkSellingPricePesewas: setup.bulkPricePesewas, bulkEnabled: setup.bulkEnabled, bulkUnit: setup.bulkUnit, unitsPerBulk: setup.unitsPerBulk } : product;
+}
+function captureDraft() {
+  const value = (id) => /** @type {HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null} */ (document.getElementById(id))?.value;
+  draft = { productId: value("priceChangeProductId") ?? draft.productId, basePrice: value("newBaseSellingPrice") ?? draft.basePrice, bulkPrice: value("newBulkSellingPrice") ?? draft.bulkPrice, notes: value("priceChangeNotes") ?? draft.notes };
+}
+function activeFocus() {
+  const element = document.activeElement;
+  return element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement ? { id: element.id, start: element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ? element.selectionStart : null, end: element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement ? element.selectionEnd : null } : null;
+}
+function restoreFocus(focus) { if (focus?.id) requestAnimationFrame(() => { const element = document.getElementById(focus.id); if (element instanceof HTMLElement) { element.focus(); if ((element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) && focus.start !== null && focus.end !== null) element.setSelectionRange(focus.start, focus.end); } }); }
 
+function renderSellingPriceChanges(error = "", success = "", focus = null) {
+  const products = sortProductsForPresentation(state.products); const product = selectedProduct(); const priceSource = priceSourceFor(product); const bulkEnabled = supportsBulkPriceChanges(priceSource || {});
+  const baseUnit = priceSource?.baseUnit || "base unit"; const bulkUnit = priceSource?.bulkUnit || "bulk unit";
+  const currentBase = productPricePesewas(priceSource || {}, "base"); const currentBulk = productPricePesewas(priceSource || {}, "bulk");
   renderPage(`
-    <div class="page-title">
-      <h2>Price Change</h2>
-      <p>Update the current selling price for a product and keep the batch history intact.</p>
-    </div>
+    <div class="page-title"><h2>Price Changes</h2><p>Update future selling prices without changing completed sales, receipts, stock, or costs.</p></div>
+    ${error ? `<div class="message error" role="alert">${escapeHtml(error)}</div>` : ""}${success ? `<div class="message success">${escapeHtml(success)}</div>` : ""}
+    <form class="form-column panel" onsubmit="prepareSellingPriceChange(event)">
+      <div class="form-row"><label for="priceChangeProductId">Product</label><select id="priceChangeProductId" onchange="selectPriceChangeProduct(this.value)" ${saving ? "disabled" : ""}><option value="">Choose product</option>${products.map((entry) => `<option value="${escapeHtml(entry.id)}" ${entry.id === draft.productId ? "selected" : ""}>${escapeHtml(entry.name)}</option>`).join("")}</select></div>
+      ${product ? `<section id="priceChangePreview" class="sync-panel"><strong>${escapeHtml(product.name)}</strong><br>Current selling price per ${escapeHtml(baseUnit)}: ${formatPricePesewas(currentBase)}${bulkEnabled ? `<br>Current selling price per ${escapeHtml(bulkUnit)}: ${formatPricePesewas(currentBulk)}` : ""}</section>
+      <p class="field-hint">Changes apply immediately after saving, to future sales only.</p>
+      <div class="form-row"><label for="newBaseSellingPrice">New selling price per ${escapeHtml(baseUnit)} (GH₵)</label><input id="newBaseSellingPrice" class="number-field" type="text" inputmode="decimal" autocomplete="off" value="${escapeHtml(draft.basePrice)}" oninput="rememberPriceChangeDraft()" ${saving ? "disabled" : ""}><small class="field-hint">Leave blank to keep the current price.</small></div>
+      ${bulkEnabled ? `<div class="form-row"><label for="newBulkSellingPrice">New selling price per ${escapeHtml(bulkUnit)} (GH₵)</label><input id="newBulkSellingPrice" class="number-field" type="text" inputmode="decimal" autocomplete="off" value="${escapeHtml(draft.bulkPrice)}" oninput="rememberPriceChangeDraft()" ${saving ? "disabled" : ""}><small class="field-hint">Leave blank to keep the current price. It is independent of the ${escapeHtml(baseUnit)} price.</small></div>` : ""}
+      <div class="form-row"><label for="priceChangeNotes">Notes</label><textarea id="priceChangeNotes" rows="3" oninput="rememberPriceChangeDraft()" ${saving ? "disabled" : ""}>${escapeHtml(draft.notes)}</textarea></div>
+      ${pendingRequest ? renderConfirmation(product) : ""}<button type="submit" ${saving || pendingRequest ? "disabled" : ""}>${saving ? "Saving…" : "Review price change"}</button><button type="button" onclick="navigate('dashboard')" ${saving ? "disabled" : ""}>Back to Dashboard</button>` : `<div class="sync-panel">Choose a product to see its current prices.</div>`}
+    </form><h3>Price Change History</h3>${renderPriceChangeHistory()}`);
+  restoreFocus(focus);
+}
 
-    ${error ? `<div class="message error">${error}</div>` : ""}
-    ${success ? `<div class="message success">${success}</div>` : ""}
-
-    <form class="form-column panel" onsubmit="saveSellingPriceChange(event)">
-      <div class="form-row">
-        <label for="priceChangeProductId">Product</label>
-        <select id="priceChangeProductId" onchange="previewPriceChangeBatches()">
-          <option value="">Choose product</option>
-          ${products.map((product) => `
-            <option value="${product.id}">${escapeHtml(product.name)}</option>
-          `).join("")}
-        </select>
-      </div>
-
-      <div class="form-row">
-        <label for="effectiveDate">Effective Date</label>
-        <input id="effectiveDate" type="date" value="${getTodayValue()}">
-      </div>
-
-      <div class="form-row">
-        <label for="newSellingPrice">New Selling Price Per Base Unit</label>
-        <input id="newSellingPrice" class="number-field" type="number" min="0.01" step="0.01">
-      </div>
-
-      <div class="form-row">
-        <label for="priceChangeNotes">Notes</label>
-        <textarea id="priceChangeNotes" rows="3"></textarea>
-      </div>
-
-      <div id="priceChangePreview" class="sync-panel">Choose a product to preview affected batches.</div>
-
-      <button type="submit">Save Price Change</button>
-      <button type="button" onclick="navigate('dashboard')">Back to Dashboard</button>
-    </form>
-
-    <h3>Price Change History</h3>
-    ${renderPriceChangeHistory()}
-  `);
+function renderConfirmation(product) {
+  const parts = Object.entries(pendingRequest.changes).map(([key, value]) => { const unit = key === "basePricePesewas" ? product.baseUnit || "base unit" : product.bulkUnit || "bulk unit"; return `<li>${escapeHtml(unit)}: ${formatPricePesewas(pendingRequest.expectedPrices[key])} → ${formatPricePesewas(value)}</li>`; }).join("");
+  return `<section class="sync-panel" aria-live="polite"><strong>Confirm price change</strong><ul>${parts}</ul><p>Changes apply immediately after saving, to future sales only.</p><button type="button" onclick="confirmSellingPriceChange()">Confirm and save</button><button type="button" onclick="cancelSellingPriceChange()">Edit prices</button></section>`;
 }
 
 function renderPriceChangeHistory() {
-  if (!Array.isArray(state.priceChanges) || state.priceChanges.length === 0) {
-    return `<div class="card">No selling-price changes have been recorded yet.</div>`;
-  }
-
-  return `
-    <div class="list-grid">
-      ${state.priceChanges
-        .slice()
-        .sort((left, right) => new Date(right.effectiveDate || right.createdAt || 0) - new Date(left.effectiveDate || left.createdAt || 0))
-        .map((entry) => `
-          <div class="card">
-            <strong>${escapeHtml(getProductName(entry.productId))}</strong><br>
-            Effective Date: ${entry.effectiveDate || "N/A"}<br>
-            Old Price: ${formatCurrency(entry.oldSellingPrice)}<br>
-            New Price: ${formatCurrency(entry.newSellingPrice)}<br>
-            Affected Batches: ${Array.isArray(entry.affectedBatchIds) ? entry.affectedBatchIds.length : 0}<br>
-            Notes: ${entry.notes || "N/A"}
-          </div>
-        `).join("")}
-    </div>
-  `;
+  if (!Array.isArray(state.priceChanges) || state.priceChanges.length === 0) return `<div class="card">No selling-price changes have been recorded yet.</div>`;
+  return `<div class="list-grid">${state.priceChanges.slice().sort((left, right) => new Date(right.savedAt || right.createdAt || 0) - new Date(left.savedAt || left.createdAt || 0)).map((entry) => {
+    const changes = entry.changes || (entry.newSellingPrice ? { basePricePesewas: { oldPricePesewas: Math.round(Number(entry.oldSellingPrice || 0) * 100), newPricePesewas: Math.round(Number(entry.newSellingPrice || 0) * 100) } } : {});
+    const lines = Object.entries(changes).map(([key, change]) => `${key === "basePricePesewas" ? "Base" : "Bulk"}: ${formatPricePesewas(change.oldPricePesewas)} → ${formatPricePesewas(change.newPricePesewas)}`).join("<br>");
+    return `<div class="card"><strong>${escapeHtml(getProductName(entry.productId))}</strong><br>${lines || "Legacy price record"}<br>Saved: ${escapeHtml(entry.savedAt || entry.createdAt || "N/A")}<br>By: ${escapeHtml(entry.actor?.fullName || entry.createdBy?.fullName || "Unknown")}<br>Notes: ${escapeHtml(entry.notes || "N/A")}</div>`;
+  }).join("")}</div>`;
 }
 
-function previewPriceChangeBatches() {
-  const productId = document.getElementById("priceChangeProductId")?.value || "";
-  const preview = document.getElementById("priceChangePreview");
-  const product = getProductById(productId);
-
-  if (!preview) {
-    return;
-  }
-
-  if (!product) {
-    preview.innerHTML = "Choose a product to preview affected batches.";
-    return;
-  }
-
-  if (Number(product.inventorySchemaVersion) === 2) {
-    renderSellingPriceChanges("Approved v2 prices are authoritative server fields and cannot be changed through the legacy price-change workflow.");
-    return;
-  }
-
-  const affectedBatches = getAffectedBatches(productId);
-  const currentSellingPrice = window.app?.resolveCurrentSellingPrice?.(product, "base") || Number(product.sellingPrice || 0);
-  const currentBulkSellingPrice = window.app?.resolveCurrentSellingPrice?.(product, "bulk") || Number(product.bulkSellingPrice || 0);
-
-  preview.innerHTML = `
-    <strong>${escapeHtml(product.name)}</strong><br>
-    Current selling price: ${formatCurrency(currentSellingPrice)}<br>
-    Current bulk selling price: ${formatCurrency(currentBulkSellingPrice)}<br>
-    Active batches affected: ${affectedBatches.length}<br>
-    ${affectedBatches.length > 0 ? affectedBatches.map((batch) => `
-      Batch ${escapeHtml(batch.id)} at ${formatCurrency(batch.unitSellingPrice)}<br>
-    `).join("") : "No active batches found."}
-  `;
+function selectPriceChangeProduct(productId) { draft = { productId, basePrice: "", bulkPrice: "", notes: draft.notes }; pendingRequest = null; renderSellingPriceChanges(); }
+function rememberPriceChangeDraft() { captureDraft(); }
+function prepareSellingPriceChange(event) {
+  event?.preventDefault?.(); const focus = activeFocus(); captureDraft();
+  try { pendingRequest = buildPriceChangeRequest({ product: priceSourceFor(selectedProduct()), baseInput: draft.basePrice, bulkInput: draft.bulkPrice, notes: draft.notes }); renderSellingPriceChanges("", ""); }
+  catch (error) { renderSellingPriceChanges(String(error?.message || "Enter valid selling prices."), "", focus); }
 }
-
-async function saveSellingPriceChange(event) {
-  event?.preventDefault?.();
-
-  const productId = document.getElementById("priceChangeProductId")?.value || "";
-  const effectiveDate = document.getElementById("effectiveDate")?.value || "";
-  const newSellingPrice = Number(document.getElementById("newSellingPrice")?.value || 0);
-  const notes = document.getElementById("priceChangeNotes")?.value.trim() || "";
-  const product = getProductById(productId);
-
-  if (!product) {
-    renderSellingPriceChanges("Choose a product before saving the price change.");
-    return;
-  }
-
-  if (Number(product.inventorySchemaVersion) === 2) {
-    renderSellingPriceChanges("Approved v2 prices are authoritative server fields and cannot be changed through the legacy price-change workflow.");
-    return;
-  }
-
-  if (!effectiveDate) {
-    renderSellingPriceChanges("Choose an effective date.");
-    return;
-  }
-
-  if (!Number.isFinite(newSellingPrice) || newSellingPrice <= 0) {
-    renderSellingPriceChanges("Enter a valid new selling price.");
-    return;
-  }
-
-  const affectedBatches = getAffectedBatches(productId, effectiveDate);
-  const oldSellingPrice = Number(window.app?.resolveCurrentSellingPrice?.(product, "base") || product.sellingPrice || 0);
-  const bulkSellingPrice = newSellingPrice * Number(product.unitsPerBulk || 1);
-  const changeId = `price_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-
-  const priceChange = {
-    id: changeId,
-    productId,
-    productName: product.name,
-    effectiveDate,
-    oldSellingPrice,
-    newSellingPrice,
-    affectedBatchIds: affectedBatches.map((batch) => batch.id),
-    notes,
-    createdAt: new Date().toISOString(),
-    createdBy: state.user
-      ? {
-          id: state.user.id || state.user.username,
-          fullName: state.user.fullName || state.user.username,
-          username: state.user.username,
-          role: state.user.role
-        }
-      : null
-  };
-
-  product.sellingPrice = newSellingPrice;
-  product.bulkSellingPrice = bulkSellingPrice;
-  product.sellingPriceEffectiveDate = effectiveDate;
-  product.sellingPriceUpdatedAt = new Date().toISOString();
-
-  affectedBatches.forEach((batch) => {
-    batch.unitSellingPrice = newSellingPrice;
-    batch.bulkSellingPrice = bulkSellingPrice;
-    batch.sellingPriceEffectiveDate = effectiveDate;
-    batch.sellingPriceChangeId = changeId;
-  });
-
+async function confirmSellingPriceChange() {
+  if (!pendingRequest || saving) return; saving = true; const focus = activeFocus(); renderSellingPriceChanges("", "", focus);
   try {
-    await savePriceChangeAndProductToCloud(priceChange, product);
-  } catch (error) {
-    logAppError("Price change save failed", error);
-    renderSellingPriceChanges(
-      toUserMessage(error, "Unable to save the price change to Firestore. Check your connection and try again."),
-      ""
-    );
-    return;
-  }
-
-  state.priceChanges.push(priceChange);
-  saveState();
-  renderSellingPriceChanges("", "Selling price saved and batch history recorded.");
+    const result = await saveAuthorizedPriceChange(pendingRequest); const index = state.products.findIndex((product) => product.id === result.product.id);
+    if (index >= 0) state.products[index] = { ...state.products[index], ...result.product };
+    if (result.openingStockSetup) { const setupIndex = state.openingStockProducts.findIndex((entry) => entry.productId === result.openingStockSetup.productId); if (setupIndex >= 0) state.openingStockProducts[setupIndex] = { ...state.openingStockProducts[setupIndex], ...result.openingStockSetup }; }
+    const existing = state.priceChanges.findIndex((entry) => entry.id === result.priceChange.id); if (existing >= 0) state.priceChanges[existing] = result.priceChange; else state.priceChanges.push(result.priceChange);
+    draft = { productId: result.product.id, basePrice: "", bulkPrice: "", notes: "" }; pendingRequest = null; saveState(); renderSellingPriceChanges("", "Selling prices saved. Future quotes now use the new price.");
+  } catch (error) { logAppError("Price change save failed", error); renderSellingPriceChanges(toUserMessage(error, "Unable to save the price change."), "", focus); }
+  finally { saving = false; }
 }
-
-function getAffectedBatches(productId, effectiveDate = "") {
-  const cutoff = effectiveDate ? new Date(`${effectiveDate}T00:00:00`) : null;
-
-  return (app.getDisplayStockBatches?.() || []).filter((batch) => {
-    if (batch.productId !== productId || Number(batch.quantity || 0) <= 0) {
-      return false;
-    }
-
-    if (!cutoff) {
-      return isBatchCurrentlyActive(batch);
-    }
-
-    return isBatchActiveOnDate(batch, cutoff);
-  });
-}
-
-function isBatchCurrentlyActive(batch) {
-  return isBatchActiveOnDate(batch, new Date());
-}
-
-function isBatchActiveOnDate(batch, cutoff) {
-  if (!batch) {
-    return false;
-  }
-
-  const receivedAt = batch.receivedAt || batch.purchaseDate || batch.createdAt;
-  const receivedDate = receivedAt ? new Date(receivedAt) : null;
-  const expiryDate = batch.expiryDate ? new Date(`${batch.expiryDate}T23:59:59.999`) : null;
-
-  if (receivedDate && Number.isNaN(receivedDate.getTime())) {
-    return false;
-  }
-
-  if (expiryDate && Number.isNaN(expiryDate.getTime())) {
-    return false;
-  }
-
-  const isReceivedByCutoff = !receivedDate || receivedDate <= cutoff;
-  const isNotExpiredByCutoff = !expiryDate || expiryDate >= cutoff;
-
-  return isReceivedByCutoff && isNotExpiredByCutoff;
-}
-
-function getProductById(productId) {
-  return state.products.find((product) => product.id === productId);
-}
-
-function getProductName(productId) {
-  return getProductById(productId)?.name || "Unknown product";
-}
-
-function getTodayValue() {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function formatCurrency(value) {
-  const amount = Number(value || 0);
-  return `Ghs ${amount.toFixed(2)}`;
-}
-
-function escapeHtml(value) {
-  return String(value || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-window.renderSellingPriceChanges = renderSellingPriceChanges;
-window.previewPriceChangeBatches = previewPriceChangeBatches;
-window.saveSellingPriceChange = saveSellingPriceChange;
+function cancelSellingPriceChange() { pendingRequest = null; renderSellingPriceChanges(); }
+function getProductName(productId) { return state.products.find((product) => product.id === productId)?.name || "Unknown product"; }
+function escapeHtml(value) { return String(value || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }
+const pageWindow = /** @type {any} */ (window);
+pageWindow.renderSellingPriceChanges = renderSellingPriceChanges; pageWindow.selectPriceChangeProduct = selectPriceChangeProduct; pageWindow.rememberPriceChangeDraft = rememberPriceChangeDraft; pageWindow.prepareSellingPriceChange = prepareSellingPriceChange; pageWindow.confirmSellingPriceChange = confirmSellingPriceChange; pageWindow.cancelSellingPriceChange = cancelSellingPriceChange;

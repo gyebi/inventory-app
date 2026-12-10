@@ -532,7 +532,6 @@ function rebuildStockFromCloudReceipts() {
     }));
 
   state.stock = [...receiptStock, ...openingBalanceStock, ...syntheticStock, ...stocktakeSurpluses];
-  applyPriceChangeHistoryToStock();
   syncProductSellingPricesFromStock();
 
   state.products.forEach((product) => {
@@ -547,68 +546,6 @@ function getPriceReferenceTime(entry) {
   const parsed = new Date(rawValue);
 
   return Number.isNaN(parsed.getTime()) ? 0 : parsed.getTime();
-}
-
-function applyPriceChangeHistoryToStock() {
-  if (!Array.isArray(state.stock) || state.stock.length === 0) {
-    return false;
-  }
-
-  const priceChanges = Array.isArray(state.priceChanges) ? state.priceChanges : [];
-
-  if (priceChanges.length === 0) {
-    return false;
-  }
-
-  const batchesById = new Map(state.stock.map((batch) => [batch.id, batch]));
-  let changed = false;
-
-  priceChanges
-    .slice()
-    .sort((left, right) => getPriceReferenceTime(left) - getPriceReferenceTime(right))
-    .forEach((change) => {
-      const newSellingPrice = Number(change.newSellingPrice || 0);
-
-      if (!Number.isFinite(newSellingPrice) || newSellingPrice <= 0) {
-        return;
-      }
-
-      const affectedBatchIds = Array.isArray(change.affectedBatchIds) ? change.affectedBatchIds : [];
-
-      affectedBatchIds.forEach((batchId) => {
-        const batch = batchesById.get(batchId);
-
-        if (!batch) {
-          return;
-        }
-
-        const product = state.products.find((item) => item.id === batch.productId);
-        const unitsPerBulk = Number(product?.unitsPerBulk || 1) > 0 ? Number(product.unitsPerBulk || 1) : 1;
-        const bulkSellingPrice = newSellingPrice * unitsPerBulk;
-
-        if (batch.unitSellingPrice !== newSellingPrice) {
-          batch.unitSellingPrice = newSellingPrice;
-          changed = true;
-        }
-
-        if (batch.bulkSellingPrice !== bulkSellingPrice) {
-          batch.bulkSellingPrice = bulkSellingPrice;
-          changed = true;
-        }
-
-        if (change.effectiveDate && batch.sellingPriceEffectiveDate !== change.effectiveDate) {
-          batch.sellingPriceEffectiveDate = change.effectiveDate;
-          changed = true;
-        }
-
-        if (batch.sellingPriceChangeId !== change.id) {
-          batch.sellingPriceChangeId = change.id;
-          changed = true;
-        }
-      });
-    });
-
-  return changed;
 }
 
 function resolveCurrentSellingPrice(productOrProductId, saleUnit = "base") {
@@ -633,6 +570,12 @@ function resolveCurrentSellingPrice(productOrProductId, saleUnit = "base") {
   }
 
   const unitsPerBulk = Number(product.unitsPerBulk || 1) > 0 ? Number(product.unitsPerBulk || 1) : 1;
+  // Product prices are the current source of truth. Price Changes deliberately
+  // never rewrites receipt/batch snapshots, so completed sales and historical
+  // stock records retain their original values.
+  const persistedPrice = resolvePersistedProductSellingPrice(product, saleUnit);
+  if (persistedPrice > 0) return persistedPrice;
+
   const sellableBatches = getSellableBatches(product.id)
     .slice()
     .sort((left, right) => getPriceReferenceTime(right) - getPriceReferenceTime(left));
@@ -687,7 +630,7 @@ function replaceStockReceipts(receipts = []) {
 
 function replacePriceChanges(priceChanges = []) {
   state.priceChanges = Array.isArray(priceChanges) ? priceChanges : [];
-  const changed = applyPriceChangeHistoryToStock() || syncProductSellingPricesFromStock();
+  const changed = syncProductSellingPricesFromStock();
   if (changed) {
     saveState();
     return;
