@@ -87,9 +87,16 @@ try {
   assert.equal(provisionalRecord.data()?.items?.[1]?.baseQuantity, 24);
   assert.equal((await getDoc(doc(admin.db, "provisionalOpeningStockProducts", provisionalProductId))).data()?.revision, 1);
   assert.equal((await getDoc(doc(admin.db, "provisionalOpeningStockProducts", provisionalBulkProductId))).data()?.revision, 1);
-  await manager.call("reviewProvisionalOpeningStockProduct")({ productId: provisionalProductId, expectedRevision: 1, decision: "approve", details: { baseUnit: "Bottle", saleUnit: "bulk", bulkUnit: "Carton", unitsPerBulk: 12, unitPricePesewas: 3200 }, approvedBasePricePesewas: 300, approvedBulkPricePesewas: 3200 });
+  const individualApproval = { baseUnit: "Bottle", bulkEnabled: false, bulkUnit: null, unitsPerBulk: null, basePricePesewas: 300, bulkPricePesewas: null };
+  const savedDraft = await manager.call("reviewProvisionalOpeningStockProduct")({ productId: provisionalProductId, expectedRevision: 1, decision: "draft", approval: individualApproval });
+  assert.equal(savedDraft.data.status, "needs_review");
+  await manager.call("reviewProvisionalOpeningStockProduct")({ productId: provisionalProductId, expectedRevision: 1, decision: "approve", approval: individualApproval });
   const approvedProvisionalSetup = await getDoc(doc(admin.db, "openingStockProducts", provisionalProductId));
   assert.equal(approvedProvisionalSetup.data()?.status, "unverified");
+  assert.equal(approvedProvisionalSetup.data()?.bulkEnabled, false);
+  const individualQuote = await sales.call("quoteOpeningStockSale")({ items: [{ productId: provisionalProductId, quantity: 2, unit: "base" }], paymentMethod: "cash" });
+  assert.equal(individualQuote.data.sale.items[0].unitPricePesewas, 300);
+  await assert.rejects(() => sales.call("quoteOpeningStockSale")({ items: [{ productId: provisionalProductId, quantity: 1, unit: "bulk" }], paymentMethod: "cash" }), failCode("failed-precondition"));
   await setDoc(doc(admin.db, "products", productId), { name: "Synthetic opening water", category: "Synthetic opening", baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12, quantity: 0, active: true, createdAt: new Date().toISOString() });
   const setup = { productId, baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12, basePricePesewas: 300, bulkPricePesewas: 3600, expectedRevision: 0, confirmUncounted: true };
   await assert.rejects(() => sales.call("configureOpeningStockProduct")(setup), failCode("permission-denied"));

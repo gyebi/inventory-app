@@ -73,6 +73,48 @@ nav button {
   background: var(--brand-green-soft);
 }
 
+.review-submission {
+  background: var(--brand-blue-soft);
+  border: 1px solid #b7dced;
+  border-radius: 6px;
+  margin: 10px 0;
+  padding: 12px;
+}
+
+.review-approval {
+  border-top: 2px solid var(--brand-line);
+  margin-top: 16px;
+  padding-top: 12px;
+}
+
+.review-summary {
+  display: grid;
+  gap: 4px 12px;
+  grid-template-columns: max-content 1fr;
+  margin: 8px 0 0;
+}
+
+.review-summary dt {
+  color: var(--brand-muted);
+}
+
+.review-summary dd {
+  margin: 0;
+}
+
+.field-error {
+  color: var(--brand-danger);
+  display: block;
+  margin-top: 4px;
+}
+
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
 hr {
   margin: 10px 0;
 }

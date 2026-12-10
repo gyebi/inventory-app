@@ -7,6 +7,7 @@ const positivePrice = (value) => {
 // bulk price is an explicit approval, so it must win over a derived base-price
 // conversion when selling a bulk unit.
 export function resolvePersistedProductSellingPrice(product = {}, saleUnit = "base") {
+  if (saleUnit === "bulk" && product.bulkEnabled === false) return 0;
   const unitsPerBulk = Number(product.unitsPerBulk || 1) > 0
     ? Number(product.unitsPerBulk || 1)
     : 1;

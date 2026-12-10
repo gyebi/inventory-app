@@ -28,6 +28,16 @@ function openingStockSetup(productId) {
   return (state.openingStockProducts || []).find((setup) => setup.productId === productId && setup.status === "unverified") || null;
 }
 
+function supportsBulkSelling(product) {
+  const opening = openingStockSetup(product?.id);
+  const source = opening || product || {};
+  // A missing flag is a legacy bulk-capable record. Only an explicit false
+  // removes the bulk option for newly approved individual-only products.
+  return source.bulkEnabled !== false && Boolean(source.bulkUnit) &&
+    Number(source.unitsPerBulk) >= 1 &&
+    Number(opening ? source.bulkPricePesewas : (source.bulkSellingPricePesewas ?? source.bulkSellingPrice)) > 0;
+}
+
 function isPotentialProvisionalProduct(product) {
   return product && Number(product.inventorySchemaVersion) !== 2 &&
     product.active !== false && product.isActive !== false &&
@@ -102,6 +112,7 @@ function addProvisionalSaleCartItem() {
 
 function formatSaleStock(product) {
   const quantity = getCommittedBaseQuantity(product);
+  if (!supportsBulkSelling(product)) return `${quantity} ${product?.baseUnit || "base unit"}(s)`;
   const unitsPerBulk = Number(product?.unitsPerBulk || 1) > 0 ? Number(product.unitsPerBulk) : 1;
   return `${Math.floor(quantity / unitsPerBulk)} ${product?.bulkUnit || "bulk unit"}(s) and ${quantity % unitsPerBulk} ${product?.baseUnit || "base unit"}(s)`;
 }
@@ -125,6 +136,7 @@ function getSaleUnitPrice(product, saleUnit = "bulk") {
   if (!product) {
     return 0;
   }
+  if (saleUnit === "bulk" && !supportsBulkSelling(product)) return 0;
 
   // Approved v2 prices are stored in pesewas; legacy prices are in cedis.
   if (product.inventorySchemaVersion === 2 && product.pricingStatus === "approved") {
@@ -165,7 +177,7 @@ function toBaseQuantity(product, quantity, saleUnit = "bulk") {
   }
 
   const opening = openingStockSetup(product.id);
-  return saleUnit === "base"
+  return saleUnit === "base" || !supportsBulkSelling(product)
     ? quantity
     : quantity * Number(opening?.unitsPerBulk || product.unitsPerBulk || 1);
 }
@@ -300,6 +312,7 @@ function renderSales(error = "") {
   const options = products.map(
     (product) => `<option value="${product.id}" ${product.id === selectedProduct.id ? "selected" : ""}>${product.name}</option>`
   ).join("");
+  if (!supportsBulkSelling(selectedProduct)) selectedSaleUnit = "base";
   const baseUnitLabel = selectedProduct.baseUnit || "base unit";
   const bulkUnitLabel = selectedProduct.bulkUnit || "bulk unit";
   const {
@@ -359,7 +372,7 @@ function renderSales(error = "") {
         ${isPotentialProvisionalProduct(selectedProduct) && !openingStockSetup(selectedProduct.id) ? renderProvisionalEntry(selectedProduct, unresolvedCheckout) : `<div class="form-row">
           <label for="saleUnit">Unit Type</label>
           <select id="saleUnit" onchange="updateSalePreview()">
-            <option value="bulk" ${selectedSaleUnit === "bulk" ? "selected" : ""}>Bulk Unit (${bulkUnitLabel})</option>
+            ${supportsBulkSelling(selectedProduct) ? `<option value="bulk" ${selectedSaleUnit === "bulk" ? "selected" : ""}>Bulk Unit (${bulkUnitLabel})</option>` : ""}
             <option value="base" ${selectedSaleUnit === "base" ? "selected" : ""}>Base Unit (${baseUnitLabel})</option>
           </select>
         </div>
@@ -446,7 +459,7 @@ function updateSalePreview() {
   }
 
   selectedProductId = product.id;
-  selectedSaleUnit = saleUnit;
+  selectedSaleUnit = saleUnit === "bulk" && !supportsBulkSelling(product) ? "base" : saleUnit;
   if (isPotentialProvisionalProduct(product) && !openingStockSetup(product.id) && provisionalEligibility.productId !== product.id) {
     provisionalDraft = {};
     void loadProvisionalEligibility(product.id);
@@ -458,8 +471,8 @@ function updateSalePreview() {
   } = getSaleAvailabilitySummary(product, saleUnit);
   quantityLabel.textContent = `Quantity (${getProductUnitLabel(product, saleUnit)})`;
   unitSelect.innerHTML = `
-    <option value="bulk" ${saleUnit === "bulk" ? "selected" : ""}>Bulk Unit (${product.bulkUnit || "bulk unit"})</option>
-    <option value="base" ${saleUnit === "base" ? "selected" : ""}>Base Unit (${product.baseUnit || "base unit"})</option>
+    ${supportsBulkSelling(product) ? `<option value="bulk" ${selectedSaleUnit === "bulk" ? "selected" : ""}>Bulk Unit (${product.bulkUnit || "bulk unit"})</option>` : ""}
+    <option value="base" ${selectedSaleUnit === "base" ? "selected" : ""}>Base Unit (${product.baseUnit || "base unit"})</option>
   `;
 
   summary.innerHTML = `
@@ -474,7 +487,7 @@ function addSaleCartItem() {
   if (getUnresolvedSecureCheckout() || getUnresolvedOpeningStockCheckout()) return;
 
   const productId = document.getElementById("productIndex")?.value;
-  const saleUnit = document.getElementById("saleUnit")?.value || "bulk";
+  const saleUnit = document.getElementById("saleUnit")?.value || "base";
   const quantity = Number(document.getElementById("qty")?.value);
   const product = state.products.find((item) => item.id === productId);
 
@@ -485,6 +498,10 @@ function addSaleCartItem() {
 
   if (isPotentialProvisionalProduct(product) && !openingStockSetup(product.id)) {
     renderSales("This unconfigured legacy product can only be added through the server-confirmed provisional details form.");
+    return;
+  }
+  if (saleUnit === "bulk" && !supportsBulkSelling(product)) {
+    renderSales(`${product.name} is approved for individual-unit sales only.`);
     return;
   }
 

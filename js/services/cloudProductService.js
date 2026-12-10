@@ -49,8 +49,13 @@ export const toCloudProduct = (product) => ({
   name: product.name,
   category: product.category || "",
   baseUnit: product.baseUnit || "Bottle",
-  bulkUnit: product.bulkUnit || "Carton",
-  unitsPerBulk: Number(product.unitsPerBulk || 1),
+  ...(product.bulkEnabled === false
+    ? { bulkEnabled: false, bulkUnit: null, unitsPerBulk: null, bulkSellingPrice: null }
+    : {
+      ...(product.bulkEnabled === true ? { bulkEnabled: true } : {}),
+      bulkUnit: product.bulkUnit || "Carton",
+      unitsPerBulk: Number(product.unitsPerBulk || 1)
+    }),
   lowStockThreshold: Number(product.lowStockThreshold || 10),
   // quantity and sellableQuantity are server-authoritative projections for v2.
   // Omit them from all browser product writes so a local reconstruction cannot
@@ -62,7 +67,7 @@ export const toCloudProduct = (product) => ({
   ...(toOptionalPositiveNumber(product.costPrice) !== undefined ? { costPrice: toOptionalPositiveNumber(product.costPrice) } : {}),
   ...(toOptionalPositiveNumber(product.bulkCostPrice) !== undefined ? { bulkCostPrice: toOptionalPositiveNumber(product.bulkCostPrice) } : {}),
   ...(toOptionalPositiveNumber(product.sellingPrice) !== undefined ? { sellingPrice: toOptionalPositiveNumber(product.sellingPrice) } : {}),
-  ...(toOptionalPositiveNumber(product.bulkSellingPrice) !== undefined ? { bulkSellingPrice: toOptionalPositiveNumber(product.bulkSellingPrice) } : {}),
+  ...(product.bulkEnabled === false ? {} : toOptionalPositiveNumber(product.bulkSellingPrice) !== undefined ? { bulkSellingPrice: toOptionalPositiveNumber(product.bulkSellingPrice) } : {}),
   ...(product.sellingPriceEffectiveDate ? { sellingPriceEffectiveDate: product.sellingPriceEffectiveDate } : {}),
   ...(product.sellingPriceUpdatedAt ? { sellingPriceUpdatedAt: product.sellingPriceUpdatedAt } : {}),
   updatedAt: serverTimestamp()

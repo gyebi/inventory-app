@@ -16,7 +16,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     const allowed = new Set([
       "productId", "baseUnit", "bulkUnit", "unitsPerBulk",
       "basePricePesewas", "bulkPricePesewas", "expectedRevision",
-      "confirmUncounted"
+      "confirmUncounted", "bulkEnabled"
     ]);
 
     if (Object.keys(data).some((key) => !allowed.has(key))) {
@@ -46,16 +46,26 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       return value;
     }
 
-    const baseUnit = unit(data.baseUnit, "Base unit");
-    const bulkUnit = unit(data.bulkUnit, "Bulk unit");
-    const unitsPerBulk = integer(
-      data.unitsPerBulk, "Units per bulk", 1, 1000000
-    );
-
-    if (baseUnit.toLowerCase() === bulkUnit.toLowerCase() &&
-        unitsPerBulk !== 1) {
-      fail("invalid-argument",
-        "Identical base and bulk labels require a conversion of one.");
+    const baseUnit = unit(data.baseUnit, "Individual unit");
+    // Documents created before bulkEnabled existed always represented a bulk
+    // setup.  Defaulting omitted flags to true preserves those products;
+    // individual-only setup must be an explicit reviewer decision.
+    const bulkEnabled = data.bulkEnabled === undefined ? true : data.bulkEnabled;
+    if (typeof bulkEnabled !== "boolean") {
+      fail("invalid-argument", "Bulk selling choice must be true or false.");
+    }
+    let bulkUnit = null;
+    let unitsPerBulk = null;
+    let bulkPricePesewas = null;
+    if (bulkEnabled) {
+      bulkUnit = unit(data.bulkUnit, "Bulk unit");
+      unitsPerBulk = integer(data.unitsPerBulk, "Individual units per bulk", 1, 1000000);
+      if (baseUnit.toLowerCase() === bulkUnit.toLowerCase() && unitsPerBulk !== 1) {
+        fail("invalid-argument", "Identical individual and bulk labels require a conversion of one.");
+      }
+      bulkPricePesewas = integer(data.bulkPricePesewas, "Bulk price", 1, 1000000000);
+    } else if (data.bulkUnit != null || data.unitsPerBulk != null || data.bulkPricePesewas != null) {
+      fail("invalid-argument", "Remove bulk values when this product is sold by individual unit only.");
     }
 
     if (data.confirmUncounted !== true) {
@@ -66,14 +76,13 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     return {
       productId,
       baseUnit,
+      bulkEnabled,
       bulkUnit,
       unitsPerBulk,
       basePricePesewas: integer(
         data.basePricePesewas, "Base price", 1, 1000000000
       ),
-      bulkPricePesewas: integer(
-        data.bulkPricePesewas, "Bulk price", 1, 1000000000
-      ),
+      bulkPricePesewas,
       expectedRevision: integer(
         data.expectedRevision, "Revision", 0, 1000000000
       )
@@ -165,6 +174,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       const setup = {
         productId: input.productId,
         baseUnit: input.baseUnit,
+        bulkEnabled: input.bulkEnabled,
         bulkUnit: input.bulkUnit,
         unitsPerBulk: input.unitsPerBulk,
         basePricePesewas: input.basePricePesewas,
@@ -233,6 +243,33 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       fail("invalid-argument", field + " is outside the supported range.");
     }
     return value;
+  }
+
+  function setupBulkEnabled(setup) {
+    // Legacy approved setups did not carry the flag, but all had a complete
+    // conversion and price. Treat those as bulk-capable rather than silently
+    // changing how they can be sold.
+    if (setup?.bulkEnabled === false) return false;
+    return typeof setup?.bulkUnit === "string" && setup.bulkUnit.trim() !== "" &&
+      Number.isSafeInteger(setup?.unitsPerBulk) && setup.unitsPerBulk >= 1 &&
+      Number.isSafeInteger(setup?.bulkPricePesewas) && setup.bulkPricePesewas > 0;
+  }
+
+  function persistedSetupInput(productId, setup) {
+    const bulkEnabled = setupBulkEnabled(setup);
+    return {
+      productId,
+      baseUnit: setup.baseUnit,
+      bulkEnabled,
+      ...(bulkEnabled ? {
+        bulkUnit: setup.bulkUnit,
+        unitsPerBulk: setup.unitsPerBulk,
+        bulkPricePesewas: setup.bulkPricePesewas
+      } : {}),
+      basePricePesewas: setup.basePricePesewas,
+      expectedRevision: setup.revision,
+      confirmUncounted: true
+    };
   }
 
   function provisionalDetails(value) {
@@ -519,22 +556,16 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
         }
 
         // Revalidate persisted packaging and prices, not browser-supplied values.
-        const approved = validateSetup({
-          productId,
-          baseUnit: setup.baseUnit,
-          bulkUnit: setup.bulkUnit,
-          unitsPerBulk: setup.unitsPerBulk,
-          basePricePesewas: setup.basePricePesewas,
-          bulkPricePesewas: setup.bulkPricePesewas,
-          expectedRevision: setup.revision,
-          confirmUncounted: true
-        });
+        const approved = validateSetup(persistedSetupInput(productId, setup));
         setups.set(productId, { product, approved });
       }
 
       let subtotalPesewas = 0;
       const items = inputs.map((input) => {
         const { product, approved } = setups.get(input.productId);
+        if (input.unit === "bulk" && !approved.bulkEnabled) {
+          fail("failed-precondition", "This product is approved for individual-unit sales only.");
+        }
         const unitPricePesewas = input.unit === "base"
           ? approved.basePricePesewas : approved.bulkPricePesewas;
         const lineTotalPesewas = safeMultiply(
@@ -668,6 +699,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
           (product.sellableQuantity !== undefined && product.sellableQuantity !== 0) ||
           quoted.some((item) => item.setupRevision !== setup.revision ||
             item.unitsPerBulk !== setup.unitsPerBulk ||
+            (item.saleUnit === "bulk" && !setupBulkEnabled(setup)) ||
             item.unitLabel !== (item.saleUnit === "base" ? setup.baseUnit : setup.bulkUnit) ||
             item.unitPricePesewas !== (item.saleUnit === "base" ? setup.basePricePesewas : setup.bulkPricePesewas))) {
         fail("failed-precondition", "Prices, packaging, stock status, or tax settings changed before this sale was submitted. Review the updated quote.");
@@ -824,7 +856,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       if (!product || !setup || Number(product.inventorySchemaVersion) === 2 || setup.status !== "unverified" || setup.revision !== input.expectedRevision || !Number.isSafeInteger(product.quantity) || product.quantity !== 0 || Number(product.sellableQuantity || 0) !== 0) fail("failed-precondition", "Reload the eligible product before starting its opening-stock count.");
       if (countDoc.exists && countDoc.data()?.status === "counting") fail("failed-precondition", "An opening-stock count is already active for this product.");
       const startedBy = actor(profile, uid);
-      const count = { productId: input.productId, status: "counting", setupRevision: setup.revision, baseUnit: setup.baseUnit, bulkUnit: setup.bulkUnit, unitsPerBulk: setup.unitsPerBulk, startedBy, startedAt: new Date().toISOString(), revision: 1 };
+      const count = { productId: input.productId, status: "counting", setupRevision: setup.revision, baseUnit: setup.baseUnit, bulkEnabled: setupBulkEnabled(setup), bulkUnit: setup.bulkUnit, unitsPerBulk: setup.unitsPerBulk, startedBy, startedAt: new Date().toISOString(), revision: 1 };
       transaction.set(db.collection("openingStockCounts").doc(input.productId), { ...count, serverStartedAt: FieldValue.serverTimestamp() });
       transaction.update(db.collection("openingStockProducts").doc(input.productId), { status: "counting", revision: setup.revision + 1, countingBy: startedBy, countingAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
       return { committed: true, count: { ...count, setupRevision: setup.revision + 1 } };
@@ -862,25 +894,20 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       // The approved opening prices become the normal legacy product prices at
       // activation. Revalidate the persisted approval so a malformed setup can
       // never activate stock with a zero-price checkout path.
-      const approved = validateSetup({
-        productId: setup.productId,
-        baseUnit: setup.baseUnit,
-        bulkUnit: setup.bulkUnit,
-        unitsPerBulk: setup.unitsPerBulk,
-        basePricePesewas: setup.basePricePesewas,
-        bulkPricePesewas: setup.bulkPricePesewas,
-        expectedRevision: setup.revision,
-        confirmUncounted: true
-      });
+      const approved = validateSetup(persistedSetupInput(setup.productId, setup));
       const totalBaseQuantity = input.batches.reduce((total, batch) => safeAdd(total, batch.baseQuantity, "opening balance"), 0);
       const confirmedBy = actor(profile, uid);
       const batches = input.batches.map((batch) => ({ id: `OB-${hash(`${input.productId}\u0000${batch.reference}`).slice(0, 24)}`, reference: batch.reference, baseQuantity: batch.baseQuantity, remainingBaseQuantity: batch.baseQuantity, inventoryStatus: "active", expiryDate: null, costStatus: "unknown" }));
-      const balance = { productId: input.productId, schemaVersion: 1, inventoryMode: "legacy", totalBaseQuantity, remainingBaseQuantity: totalBaseQuantity, baseUnit: count.baseUnit, bulkUnit: count.bulkUnit, unitsPerBulk: count.unitsPerBulk, costStatus: "unknown", batches, confirmedBy, confirmedAt: new Date().toISOString() };
+      const balance = { productId: input.productId, schemaVersion: 1, inventoryMode: "legacy", totalBaseQuantity, remainingBaseQuantity: totalBaseQuantity, baseUnit: count.baseUnit, bulkEnabled: approved.bulkEnabled, bulkUnit: count.bulkUnit, unitsPerBulk: count.unitsPerBulk, costStatus: "unknown", batches, confirmedBy, confirmedAt: new Date().toISOString() };
       transaction.set(balanceDoc.ref, { ...balance, serverConfirmedAt: FieldValue.serverTimestamp() });
       transaction.update(productDoc.ref, {
         quantity: totalBaseQuantity,
         sellingPrice: approved.basePricePesewas / 100,
-        bulkSellingPrice: approved.bulkPricePesewas / 100,
+        bulkEnabled: approved.bulkEnabled,
+        bulkSellingPrice: approved.bulkEnabled ? approved.bulkPricePesewas / 100 : null,
+        ...(approved.bulkEnabled
+          ? { bulkUnit: approved.bulkUnit, unitsPerBulk: approved.unitsPerBulk }
+          : { bulkUnit: null, unitsPerBulk: null }),
         updatedAt: FieldValue.serverTimestamp(),
         updatedBy: confirmedBy.uid
       });
@@ -986,21 +1013,54 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     });
   }
 
-  function reviewInput(data) {
-    if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).some((key) => !["productId", "expectedRevision", "decision", "details", "approvedBasePricePesewas", "approvedBulkPricePesewas"].includes(key))) fail("invalid-argument", "Invalid provisional review request.");
-    const decision = data.decision;
-    if (!["correct", "approve"].includes(decision)) fail("invalid-argument", "Choose whether to correct or approve these details.");
-    const details = provisionalDetails(data.details);
-    let approvedBasePricePesewas = null;
-    let approvedBulkPricePesewas = null;
-    if (decision === "approve") {
-      if (details.saleUnit !== "bulk") fail("failed-precondition", "Approval needs explicit base and bulk setup; complete the missing bulk fields first.");
-      approvedBasePricePesewas = boundedInteger(data.approvedBasePricePesewas, "Approved base price", 1, 1000000000);
-      approvedBulkPricePesewas = boundedInteger(data.approvedBulkPricePesewas, "Approved bulk price", 1, 1000000000);
-    } else if (data.approvedBasePricePesewas !== undefined || data.approvedBulkPricePesewas !== undefined) {
-      fail("invalid-argument", "Approved prices are only accepted with an approval decision.");
+  function approvalDraft(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        Object.keys(value).some((key) => !["baseUnit", "bulkEnabled", "bulkUnit", "unitsPerBulk", "basePricePesewas", "bulkPricePesewas"].includes(key))) {
+      fail("invalid-argument", "Invalid approval draft.");
     }
-    return { productId: productId(data.productId), expectedRevision: boundedInteger(data.expectedRevision, "Revision", 1, 1000000000), decision, details, approvedBasePricePesewas, approvedBulkPricePesewas };
+    const optionalLabel = (entry, field) => entry == null || entry === "" ? null : shortLabel(entry, field);
+    const optionalInteger = (entry, field, min, max) => entry == null || entry === "" ? null : boundedInteger(entry, field, min, max);
+    if (typeof value.bulkEnabled !== "boolean") fail("invalid-argument", "Choose whether this product is sold in bulk.");
+    return {
+      baseUnit: optionalLabel(value.baseUnit, "Individual unit"),
+      bulkEnabled: value.bulkEnabled,
+      bulkUnit: optionalLabel(value.bulkUnit, "Bulk unit"),
+      unitsPerBulk: optionalInteger(value.unitsPerBulk, "Individual units per bulk", 1, 1000000),
+      basePricePesewas: optionalInteger(value.basePricePesewas, "Individual price", 1, 1000000000),
+      bulkPricePesewas: optionalInteger(value.bulkPricePesewas, "Bulk price", 1, 1000000000)
+    };
+  }
+
+  function completeApprovalSetup(id, draft) {
+    return validateSetup({
+      productId: id,
+      baseUnit: draft.baseUnit,
+      bulkEnabled: draft.bulkEnabled,
+      ...(draft.bulkEnabled ? {
+        bulkUnit: draft.bulkUnit,
+        unitsPerBulk: draft.unitsPerBulk,
+        bulkPricePesewas: draft.bulkPricePesewas
+      } : {}),
+      basePricePesewas: draft.basePricePesewas,
+      expectedRevision: 0,
+      confirmUncounted: true
+    });
+  }
+
+  function reviewInput(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).some((key) => !["productId", "expectedRevision", "decision", "details", "approval"].includes(key))) fail("invalid-argument", "Invalid provisional review request.");
+    const decision = data.decision;
+    if (!["correct", "draft", "approve"].includes(decision)) fail("invalid-argument", "Choose whether to save a correction, draft, or approval.");
+    const id = productId(data.productId);
+    const expectedRevision = boundedInteger(data.expectedRevision, "Revision", 1, 1000000000);
+    if (decision === "correct") {
+      if (data.approval !== undefined) fail("invalid-argument", "Approval fields cannot be saved with a cashier correction.");
+      return { productId: id, expectedRevision, decision, details: provisionalDetails(data.details), approval: null };
+    }
+    if (data.details !== undefined) fail("invalid-argument", "Cashier submission fields are read-only during approval.");
+    const draft = approvalDraft(data.approval);
+    return { productId: id, expectedRevision, decision, details: null,
+      approval: decision === "approve" ? completeApprovalSetup(id, draft) : draft };
   }
 
   async function reviewProvisionalProduct(request) {
@@ -1021,8 +1081,29 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       }
       const reviewer = actor(profile, uid);
       const reviewedAt = new Date().toISOString();
+      if (input.decision === "draft") {
+        const draftRevision = Number(provisional.approvalDraftRevision || 0) + 1;
+        const draft = { productId: input.productId, forRevision: provisional.revision,
+          approval: input.approval, source: "review", decision: "draft",
+          enteredBy: reviewer, enteredAt: reviewedAt, draftRevision };
+        transaction.set(provisionalRef.collection("reviews").doc(`draft-${draftRevision}`), {
+          ...draft, reviewedBy: reviewer, reviewedAt,
+          serverReviewedAt: FieldValue.serverTimestamp()
+        });
+        transaction.update(provisionalRef, {
+          approvalDraft: input.approval,
+          approvalDraftForRevision: provisional.revision,
+          approvalDraftRevision: draftRevision,
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        return { committed: true, status: "needs_review", revision: provisional.revision, draftRevision };
+      }
       const nextRevision = provisional.revision + 1;
-      const revision = { productId: input.productId, revision: nextRevision, details: input.details, source: "review", decision: input.decision, enteredBy: reviewer, enteredAt: reviewedAt, replacesRevision: provisional.revision };
+      const revision = { productId: input.productId, revision: nextRevision,
+        details: input.decision === "correct" ? input.details : provisional.latest,
+        approval: input.decision === "approve" ? input.approval : null,
+        source: "review", decision: input.decision, enteredBy: reviewer,
+        enteredAt: reviewedAt, replacesRevision: provisional.revision };
       transaction.set(provisionalRef.collection("revisions").doc(String(nextRevision)), { ...revision, serverEnteredAt: FieldValue.serverTimestamp() });
       transaction.set(provisionalRef.collection("reviews").doc(String(nextRevision)), { ...revision, reviewedBy: reviewer, reviewedAt, serverReviewedAt: FieldValue.serverTimestamp() });
       if (input.decision === "correct") {
@@ -1031,18 +1112,13 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       }
       // Both prices are explicit reviewer input. In particular, do not derive a
       // base price from the cashier's bulk price (or vice versa).
-      const approved = validateSetup({ productId: input.productId,
-        baseUnit: input.details.baseUnit, bulkUnit: input.details.bulkUnit,
-        unitsPerBulk: input.details.unitsPerBulk,
-        basePricePesewas: input.approvedBasePricePesewas,
-        bulkPricePesewas: input.approvedBulkPricePesewas,
-        expectedRevision: 0, confirmUncounted: true });
+      const approved = input.approval;
       transaction.set(db.collection("openingStockProducts").doc(input.productId), {
         ...approved, status: "unverified", revision: 1, salesStarted: provisional.salesStarted === true,
         approvedBy: uid, approvedFromProvisionalRevision: nextRevision,
         createdBy: uid, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp()
       });
-      transaction.update(provisionalRef, { status: "approved", revision: nextRevision, latest: input.details,
+      transaction.update(provisionalRef, { status: "approved", revision: nextRevision, latest: provisional.latest,
         latestSource: "review", latestEnteredBy: reviewer, approvedSetupRevision: 1,
         updatedAt: FieldValue.serverTimestamp() });
       return { committed: true, status: "approved", revision: nextRevision, setupRevision: 1 };

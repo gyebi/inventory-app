@@ -127,6 +127,9 @@ function createSecureSalesService({ db, FieldValue, HttpsError, now = () => new 
 
   function pricing(product, unit) {
     if (product.pricingStatus !== "approved") fail("failed-precondition", "This product has no manager-approved canonical selling price.");
+    if (unit === "bulk" && product.bulkEnabled === false) {
+      fail("failed-precondition", "This product is approved for individual-unit sales only.");
+    }
     const unitsPerBulk = safeInteger(product.unitsPerBulk, "Product unitsPerBulk", { min: 1 });
     const basePricePesewas = safeInteger(product.sellingPricePesewas, "Product sellingPricePesewas", { min: 1 });
     const bulkPricePesewas = product.bulkSellingPricePesewas === undefined || product.bulkSellingPricePesewas === null ? null : safeInteger(product.bulkSellingPricePesewas, "Product bulkSellingPricePesewas", { min: 1 });
