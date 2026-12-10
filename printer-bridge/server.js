@@ -200,9 +200,9 @@ async function getPrinterStatus() {
 function createTestReceipt() {
   return {
     businessName: "Kay-Flo Enterprise",
-    businessAddress: "P. O. Box ...",
+    businessAddress: "Teshie Fertilizer Road",
     businessPhone: "0241510968",
-    businessEmail: "kay-flowent@gmail.com",
+    businessEmail: "kayflo218@gmail.com",
     receiptId: "TEST-001",
     date: new Date().toLocaleString(),
     cashier: "Test",

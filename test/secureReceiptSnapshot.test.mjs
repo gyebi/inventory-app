@@ -13,11 +13,16 @@ test("receipt uses the immutable server bulk-unit label rather than the canonica
   assert.match(text, /TOTAL\s+GHS 72\.00/);
 });
 
-test("secure sale receipts display a compact reference without changing legacy IDs", () => {
+test("receipt IDs display an eight-character suffix without changing stored IDs", () => {
   const secureId = "SEC-61136997edb1f4aa44770011cc22dd33";
+  const openingStockId = "OSL-b2606be1ad6b8974555fb292";
 
-  assert.equal(formatReceiptReference(secureId), "SEC-61136997EDB1");
+  assert.equal(formatReceiptReference(secureId), "SEC-61136997");
+  assert.equal(formatReceiptReference(openingStockId), "OSL-b2606be1");
+  assert.equal(formatReceiptReference("SEC-12345678"), "SEC-12345678");
   assert.equal(formatReceiptReference("legacy-sale-1234567890"), "legacy-sale-1234567890");
+  assert.equal(formatReceiptReference("unexpected--format"), "unexpected--format");
   assert.equal(formatReceiptReference({}), "N/A");
-  assert.match(generateReceiptText({ id: secureId, items: [], totalAmount: 0 }), /Receipt:\nSEC-61136997EDB1/);
+  assert.match(generateReceiptText({ id: secureId, items: [], totalAmount: 0 }), /Receipt:\nSEC-61136997/);
+  assert.match(generateReceiptText({ receiptId: openingStockId, items: [], totalAmount: 0 }), /Receipt:\nOSL-b2606be1/);
 });

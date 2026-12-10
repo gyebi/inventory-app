@@ -1,8 +1,8 @@
 const RECEIPT_BUSINESS = Object.freeze({
   name: "Kay-Flo Enterprise",
-  address: "P. O. Box ...",
+  address: "Teshie Fertilizer Road",
   phone: "0241510968",
-  email: "kay-flowent@gmail.com",
+  email: "kayflo218@gmail.com",
 });
 
 function cleanText(value, fallback = "") {
@@ -41,11 +41,12 @@ function formatReceiptReference(saleOrId) {
     ? saleOrId.id
     : saleOrId;
   const id = cleanText(rawId);
-  const secureSale = /^SEC-([a-f0-9]+)$/i.exec(id);
+  const prefixedId = /^([A-Za-z][A-Za-z0-9]*)-([A-Za-z0-9]+)$/.exec(id);
 
-  return secureSale
-    ? `SEC-${secureSale[1].slice(0, 12).toUpperCase()}`
-    : (id || "N/A");
+  if (!prefixedId) return id || "N/A";
+
+  const [, prefix, suffix] = prefixedId;
+  return `${prefix}-${suffix.slice(0, 8)}`;
 }
 
 function formatReceiptDateTime(value) {
@@ -83,7 +84,7 @@ function getCashierName(sale = {}) {
 function createReceiptContent(sale = {}) {
   const items = Array.isArray(sale.items) ? sale.items.slice(0, 100) : [];
   const receiptId = sale.receiptId
-    ? cleanText(sale.receiptId, "N/A")
+    ? formatReceiptReference(sale.receiptId)
     : formatReceiptReference(sale);
 
   return {
