@@ -8,6 +8,9 @@ const app = /** @type {any} */ (window).app;
 const { renderPage, state } = app;
 let selectedProductId = "";
 let message = "";
+const reviewDrafts = new Map();
+const reviewErrors = new Map();
+let reviewFocusId = "";
 
 const setupFor = (productId) => (state.openingStockProducts || []).find((entry) => entry.productId === productId) || null;
 const eligible = () => sortProductsForPresentation(state.products.filter((product) => Number(product.inventorySchemaVersion) !== 2 && product.active !== false && product.isActive !== false && Number(product.quantity || 0) === 0 && Number(product.sellableQuantity || 0) === 0));
@@ -44,6 +47,28 @@ function renderOpeningStock(error = "") {
       ${status === "verified" ? `<p class="field-hint">Opening balance is verified. Normal stock-controlled checkout is active.</p>` : ""}
     </div>` : `<div class="card">There are no eligible legacy zero-stock products. Add a product first, or use the normal inventory workflow.</div>`}
   `);
+  if (reviewFocusId) {
+    const focusId = reviewFocusId;
+    reviewFocusId = "";
+    requestAnimationFrame(() => document.getElementById(focusId)?.focus());
+  }
+}
+
+function reviewDraft(entry) {
+  const saved = entry.approvalDraftForRevision === entry.revision ? entry.approvalDraft : null;
+  const latest = entry.latest || {};
+  return reviewDrafts.get(entry.productId) || {
+    baseUnit: saved?.baseUnit ?? latest.baseUnit ?? "",
+    bulkEnabled: saved?.bulkEnabled ?? latest.saleUnit === "bulk",
+    bulkUnit: saved?.bulkUnit ?? latest.bulkUnit ?? "",
+    unitsPerBulk: saved?.unitsPerBulk ?? latest.unitsPerBulk ?? "",
+    basePrice: saved?.basePricePesewas ? String(saved.basePricePesewas / 100) : "",
+    bulkPrice: saved?.bulkPricePesewas ? String(saved.bulkPricePesewas / 100) : ""
+  };
+}
+
+function fieldError(errors, field) {
+  return errors?.[field] ? `<small class="field-error" role="alert">${escapeHtml(errors[field])}</small>` : "";
 }
 
 function renderProvisionalReview(entry) {
@@ -51,18 +76,34 @@ function renderProvisionalReview(entry) {
   const latest = entry.latest || detailsByUnit.bulk || detailsByUnit.base || {};
   const prefix = `review-${entry.productId}`;
   const product = state.products.find((item) => item.id === entry.productId);
-  const linePrices = [detailsByUnit.base && `Base: ${Number(detailsByUnit.base.unitPricePesewas || 0) / 100} GHS`, detailsByUnit.bulk && `Bulk: ${Number(detailsByUnit.bulk.unitPricePesewas || 0) / 100} GHS`].filter(Boolean).join(" · ");
-  return `<div class="card"><strong>${escapeHtml(product?.name || entry.productId)}</strong><p class="field-hint">Revision ${Number(entry.revision || 0)} · entered by ${escapeHtml(latest?.enteredBy?.fullName || entry.latestEnteredBy?.fullName || "staff")} · ${escapeHtml(linePrices || `${latest.saleUnit || "base"} at ${Number(latest.unitPricePesewas || 0) / 100} GHS`)}.</p>
-    <div class="form-row"><label>Base unit<input id="${prefix}-base" value="${escapeHtml(latest.baseUnit || "")}"></label></div>
-    <div class="form-row"><label>Sale unit<select id="${prefix}-unit"><option value="base" ${latest.saleUnit !== "bulk" ? "selected" : ""}>Base</option><option value="bulk" ${latest.saleUnit === "bulk" ? "selected" : ""}>Bulk</option></select></label></div>
-    <div class="form-row"><label>Bulk unit<input id="${prefix}-bulk" value="${escapeHtml(latest.bulkUnit || "")}"></label></div>
-    <div class="form-row"><label>Base units per bulk<input id="${prefix}-conversion" type="number" min="1" step="1" value="${escapeHtml(latest.unitsPerBulk || "")}"></label></div>
-    <div class="form-row"><label>Provisional sale price (GHS)<input id="${prefix}-price" type="number" min="0.01" step="0.01" value="${escapeHtml(latest.unitPricePesewas ? Number(latest.unitPricePesewas) / 100 : "")}"></label></div>
-    <button type="button" onclick="reviewProvisional('${escapeHtml(entry.productId)}', ${Number(entry.revision) }, 'correct')">Save correction for future provisional sales</button>
-    <p class="field-hint">To approve for normal opening-stock sales, enter both explicitly approved prices. They are never derived from this provisional price.</p>
-    <div class="form-row"><label>Approved base price (GHS)<input id="${prefix}-approved-base" type="number" min="0.01" step="0.01"></label></div>
-    <div class="form-row"><label>Approved bulk price (GHS)<input id="${prefix}-approved-bulk" type="number" min="0.01" step="0.01"></label></div>
-    <button type="button" onclick="reviewProvisional('${escapeHtml(entry.productId)}', ${Number(entry.revision)}, 'approve')">Approve completed setup</button></div>`;
+  const name = product?.name || entry.productId;
+  const draft = reviewDraft(entry);
+  const errors = reviewErrors.get(entry.productId) || {};
+  const cashierBase = detailsByUnit.base;
+  const cashierBulk = detailsByUnit.bulk;
+  const packaging = cashierBulk || cashierBase || latest;
+  const bulkSummary = packaging.bulkUnit
+    ? `${packaging.unitsPerBulk || "?"} ${packaging.baseUnit || "individual units"} per ${packaging.bulkUnit}`
+    : "No bulk packaging was submitted";
+  return `<div class="card" data-review-product="${escapeHtml(entry.productId)}"><h4>${escapeHtml(name)}</h4>
+    <section class="review-submission" aria-label="Cashier submission">
+      <strong>Cashier submission — read only</strong>
+      <p class="field-hint">Revision ${Number(entry.revision || 0)} · submitted by ${escapeHtml(latest?.enteredBy?.fullName || entry.latestEnteredBy?.fullName || "staff")}</p>
+      <dl class="review-summary"><dt>Individual unit</dt><dd>${escapeHtml(packaging.baseUnit || "Not supplied")}</dd><dt>Individual price submitted</dt><dd>${cashierBase?.unitPricePesewas ? `GHS ${(Number(cashierBase.unitPricePesewas) / 100).toFixed(2)}` : "Not submitted"}</dd><dt>Bulk price submitted</dt><dd>${cashierBulk?.unitPricePesewas ? `GHS ${(Number(cashierBulk.unitPricePesewas) / 100).toFixed(2)}` : "Not submitted"}</dd><dt>Bulk details</dt><dd>${escapeHtml(bulkSummary)}</dd></dl>
+    </section>
+    <section class="review-approval" aria-label="Approval form">
+      <h5>Approve selling details</h5>
+      <p class="field-hint">Prices are independently approved; one is never calculated from the other.</p>
+      ${errors.summary ? `<div class="message error">${escapeHtml(errors.summary)}</div>` : ""}
+      <div class="form-row"><label for="${prefix}-base">Individual unit</label><input id="${prefix}-base" value="${escapeHtml(draft.baseUnit)}" oninput="updateReviewLabels('${escapeHtml(entry.productId)}')" aria-invalid="${Boolean(errors.baseUnit)}">${fieldError(errors, "baseUnit")}</div>
+      <label><input id="${prefix}-bulk-enabled" type="checkbox" ${draft.bulkEnabled ? "checked" : ""} onchange="toggleReviewBulk('${escapeHtml(entry.productId)}')"> Sold in packs/cartons too</label>
+      ${draft.bulkEnabled ? `<div class="form-row"><label for="${prefix}-bulk">Bulk unit</label><input id="${prefix}-bulk" value="${escapeHtml(draft.bulkUnit)}" oninput="updateReviewLabels('${escapeHtml(entry.productId)}')" aria-invalid="${Boolean(errors.bulkUnit)}">${fieldError(errors, "bulkUnit")}</div>
+      <div class="form-row"><label for="${prefix}-conversion">${escapeHtml(draft.baseUnit || "Individual units")} per ${escapeHtml(draft.bulkUnit || "bulk unit")}</label><input id="${prefix}-conversion" type="number" min="1" step="1" value="${escapeHtml(draft.unitsPerBulk)}" aria-invalid="${Boolean(errors.unitsPerBulk)}">${fieldError(errors, "unitsPerBulk")}</div>` : ""}
+      <div class="form-row"><label for="${prefix}-base-price">Price per ${escapeHtml(draft.baseUnit || "individual unit")} (GHS)</label><input id="${prefix}-base-price" type="number" min="0.01" step="0.01" value="${escapeHtml(draft.basePrice)}" aria-invalid="${Boolean(errors.basePrice)}">${fieldError(errors, "basePrice")}</div>
+      ${draft.bulkEnabled ? `<div class="form-row"><label for="${prefix}-bulk-price">Price per ${escapeHtml(draft.bulkUnit || "bulk unit")} (GHS)</label><input id="${prefix}-bulk-price" type="number" min="0.01" step="0.01" value="${escapeHtml(draft.bulkPrice)}" aria-invalid="${Boolean(errors.bulkPrice)}">${fieldError(errors, "bulkPrice")}</div>` : ""}
+      <div class="button-row"><button type="button" onclick="saveReviewDraft('${escapeHtml(entry.productId)}', ${Number(entry.revision)})">Save draft</button><button type="button" onclick="approveReview('${escapeHtml(entry.productId)}', ${Number(entry.revision)})">Approve selling details</button></div>
+    </section>
+  </div>`;
 }
 
 function selectOpeningProduct(productId) { selectedProductId = productId; message = ""; renderOpeningStock(); }
@@ -90,15 +131,133 @@ async function cancelOpeningCount() {
   const setup = activeSetup();
   try { await call("cancelOpeningStockCount", { productId: selectedProductId, expectedRevision: setup?.revision }); message = "Count abandoned. Unverified selling resumed; stock was not changed."; renderOpeningStock(); } catch (error) { renderOpeningStock(toUserMessage(error, "Unable to abandon the physical count.")); }
 }
-async function reviewProvisional(productId, expectedRevision, decision) {
+function captureReviewDraft(productId) {
   const prefix = `review-${productId}`;
-  const saleUnit = inputValue(`${prefix}-unit`);
-  const details = { baseUnit: inputValue(`${prefix}-base`).trim(), saleUnit, unitPricePesewas: pesewas(inputValue(`${prefix}-price`)) };
-  const bulkUnit = inputValue(`${prefix}-bulk`).trim(); const unitsPerBulk = Number(inputValue(`${prefix}-conversion`));
-  if (saleUnit === "bulk" || bulkUnit || inputValue(`${prefix}-conversion`)) { details.bulkUnit = bulkUnit; details.unitsPerBulk = unitsPerBulk; }
-  const payload = { productId, expectedRevision, decision, details };
-  if (decision === "approve") { payload.approvedBasePricePesewas = pesewas(inputValue(`${prefix}-approved-base`)); payload.approvedBulkPricePesewas = pesewas(inputValue(`${prefix}-approved-bulk`)); }
-  try { await call("reviewProvisionalOpeningStockProduct", payload); message = decision === "approve" ? "Setup approved. Physical count is still required before normal stock-controlled checkout." : "Correction saved as a new provisional revision."; renderOpeningStock(); } catch (error) { renderOpeningStock(toUserMessage(error, "Unable to review provisional details.")); }
+  const draft = {
+    baseUnit: inputValue(`${prefix}-base`).trim(),
+    bulkEnabled: checked(`${prefix}-bulk-enabled`),
+    bulkUnit: inputValue(`${prefix}-bulk`).trim(),
+    unitsPerBulk: inputValue(`${prefix}-conversion`).trim(),
+    basePrice: inputValue(`${prefix}-base-price`).trim(),
+    bulkPrice: inputValue(`${prefix}-bulk-price`).trim()
+  };
+  reviewDrafts.set(productId, draft);
+  return draft;
+}
+
+function validateReviewDraft(productId, draft) {
+  const errors = {};
+  const hasControlCharacter = (value) => [...value].some((character) => {
+    const code = character.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+  const labelError = (value, requiredMessage) => {
+    if (!value) return requiredMessage;
+    if (value.length > 40 || hasControlCharacter(value)) return "Use a short unit name of up to 40 printable characters.";
+    return "";
+  };
+  errors.baseUnit = labelError(draft.baseUnit, "Enter the individual unit name.");
+  if (!errors.baseUnit) delete errors.baseUnit;
+  if (!pesewas(draft.basePrice)) errors.basePrice = "Enter a valid approved price per individual unit.";
+  if (draft.bulkEnabled) {
+    errors.bulkUnit = labelError(draft.bulkUnit, "Enter the bulk unit name.");
+    if (!errors.bulkUnit) delete errors.bulkUnit;
+    if (!Number.isSafeInteger(Number(draft.unitsPerBulk)) || Number(draft.unitsPerBulk) < 1) errors.unitsPerBulk = "Enter a whole number of individual units per bulk.";
+    if (!errors.unitsPerBulk && draft.baseUnit.toLowerCase() === draft.bulkUnit.toLowerCase() && Number(draft.unitsPerBulk) !== 1) errors.unitsPerBulk = "Matching unit names require a conversion of one.";
+    if (!pesewas(draft.bulkPrice)) errors.bulkPrice = "Enter a valid approved price per bulk.";
+  }
+  if (Object.keys(errors).length) {
+    const product = state.products.find((item) => item.id === productId);
+    errors.summary = `Check the selling details for ${product?.name || productId}; no selling details were approved.`;
+  }
+  return errors;
+}
+
+function reviewPayload(productId, expectedRevision, decision, draft) {
+  const approval = {
+    baseUnit: draft.baseUnit,
+    bulkEnabled: draft.bulkEnabled,
+    basePricePesewas: pesewas(draft.basePrice),
+    bulkPricePesewas: draft.bulkEnabled ? pesewas(draft.bulkPrice) : null,
+    bulkUnit: draft.bulkEnabled ? draft.bulkUnit : null,
+    unitsPerBulk: draft.bulkEnabled && draft.unitsPerBulk !== "" ? Number(draft.unitsPerBulk) : null
+  };
+  return { productId, expectedRevision, decision, approval };
+}
+
+function focusFirstReviewError(productId, errors) {
+  const prefix = `review-${productId}`;
+  const names = [["baseUnit", "base"], ["bulkUnit", "bulk"], ["unitsPerBulk", "conversion"], ["basePrice", "base-price"], ["bulkPrice", "bulk-price"]];
+  reviewFocusId = `${prefix}-${names.find(([field]) => errors[field])?.[1] || "base"}`;
+}
+
+function updateReviewLabels(productId) {
+  const prefix = `review-${productId}`;
+  const baseUnit = inputValue(`${prefix}-base`).trim() || "individual unit";
+  const bulkUnit = inputValue(`${prefix}-bulk`).trim() || "bulk unit";
+  const setLabel = (id, value) => {
+    const label = document.querySelector(`label[for="${id}"]`);
+    if (label) label.textContent = value;
+  };
+  setLabel(`${prefix}-conversion`, `${baseUnit} per ${bulkUnit}`);
+  setLabel(`${prefix}-base-price`, `Price per ${baseUnit} (GHS)`);
+  setLabel(`${prefix}-bulk-price`, `Price per ${bulkUnit} (GHS)`);
+}
+
+function reviewErrorSummary(productId, error) {
+  const product = state.products.find((item) => item.id === productId);
+  if (error?.code === "aborted") return `${product?.name || productId} changed while it was being reviewed. Your entered draft is still here; reload the current revision before approving.`;
+  if (error?.code === "permission-denied") return `You do not have permission to approve selling details for ${product?.name || productId}.`;
+  if (error?.code === "failed-precondition" && /physical count/i.test(error?.message || "")) return `Cannot change bulk selling for ${product?.name || productId} while its physical count is active. Your entered draft was preserved.`;
+  if (error?.code === "failed-precondition" && /approved setup/i.test(error?.message || "")) return `${product?.name || productId} already has approved selling details, so this review cannot replace its current packaging. Your entered draft was preserved.`;
+  if (error?.code === "failed-precondition") return `${product?.name || productId} cannot be approved in its current stock workflow. Your entered draft was preserved.`;
+  return `Check the selling details for ${product?.name || productId}; they were not approved. Your entered values were preserved.`;
+}
+
+function toggleReviewBulk(productId) {
+  const draft = captureReviewDraft(productId);
+  reviewDrafts.set(productId, draft);
+  reviewErrors.delete(productId);
+  reviewFocusId = `review-${productId}-${draft.bulkEnabled ? "bulk" : "base-price"}`;
+  renderOpeningStock();
+}
+
+async function saveReviewDraft(productId, expectedRevision) {
+  const draft = captureReviewDraft(productId);
+  const activeId = document.activeElement?.id || "";
+  reviewErrors.delete(productId);
+  try {
+    await call("reviewProvisionalOpeningStockProduct", reviewPayload(productId, expectedRevision, "draft", draft));
+    message = "Approval draft saved. This product remains in Needs review and is not yet authorised for selling.";
+    renderOpeningStock();
+  } catch (error) {
+    reviewErrors.set(productId, { summary: reviewErrorSummary(productId, error) });
+    reviewFocusId = activeId;
+    renderOpeningStock();
+  }
+}
+
+async function approveReview(productId, expectedRevision) {
+  const draft = captureReviewDraft(productId);
+  const activeId = document.activeElement?.id || "";
+  const errors = validateReviewDraft(productId, draft);
+  if (Object.keys(errors).length) {
+    reviewErrors.set(productId, errors);
+    focusFirstReviewError(productId, errors);
+    renderOpeningStock();
+    return;
+  }
+  reviewErrors.delete(productId);
+  try {
+    await call("reviewProvisionalOpeningStockProduct", reviewPayload(productId, expectedRevision, "approve", draft));
+    reviewDrafts.delete(productId);
+    message = "Selling details approved. Physical stock count is still pending.";
+    renderOpeningStock();
+  } catch (error) {
+    reviewErrors.set(productId, { summary: reviewErrorSummary(productId, error) });
+    reviewFocusId = activeId;
+    renderOpeningStock();
+  }
 }
 function escapeHtml(value) { return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }
 
@@ -109,4 +268,7 @@ globalWindow.saveOpeningSetup = saveOpeningSetup;
 globalWindow.startOpeningCount = startOpeningCount;
 globalWindow.confirmOpeningCount = confirmOpeningCount;
 globalWindow.cancelOpeningCount = cancelOpeningCount;
-globalWindow.reviewProvisional = reviewProvisional;
+globalWindow.toggleReviewBulk = toggleReviewBulk;
+globalWindow.updateReviewLabels = updateReviewLabels;
+globalWindow.saveReviewDraft = saveReviewDraft;
+globalWindow.approveReview = approveReview;

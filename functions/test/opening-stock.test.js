@@ -424,6 +424,11 @@ test("explicit zero opening count activates normal stock control without inventi
 const provisionalDetails = (overrides = {}) => ({
   baseUnit: "Bottle", saleUnit: "base", unitPricePesewas: 300, ...overrides
 });
+const approval = (overrides = {}) => ({
+  baseUnit: "Bottle", bulkEnabled: true, bulkUnit: "Carton",
+  unitsPerBulk: 12, basePricePesewas: 300, bulkPricePesewas: 3200,
+  ...overrides
+});
 const provisionalRequest = (data, uid = "sales") => ({ auth: { uid }, data });
 const provisionalQuote = (overrides = {}, uid = "sales") => provisionalRequest({
   items: [{ productId: "water", quantity: 2, details: provisionalDetails(), expectedRevision: 0 }],
@@ -629,8 +634,7 @@ test("manager approval preserves provisional history and a later physical count 
   await rejectsCode(() => api.submitProvisionalSale(provisionalRequest({ ...provisionalQuote({ items: [provisionalLine({ expectedRevision: 1 })] }).data, idempotencyKey: "provisional-racing-review-1", expectedQuoteFingerprint: staleQuote.quoteFingerprint })), "aborted");
   const countRaceData = provisionalQuote({ items: [provisionalLine({ expectedRevision: 2, details: provisionalDetails({ unitPricePesewas: 350 }) })] }).data;
   const countRaceQuote = await api.quoteProvisionalSale(provisionalRequest(countRaceData));
-  const approvedDetails = provisionalDetails({ saleUnit: "bulk", bulkUnit: "Carton", unitsPerBulk: 12, unitPricePesewas: 3200 });
-  const review = await api.reviewProvisionalProduct(provisionalRequest({ productId: "water", expectedRevision: 2, decision: "approve", details: approvedDetails, approvedBasePricePesewas: 300, approvedBulkPricePesewas: 3200 }, "manager"));
+  const review = await api.reviewProvisionalProduct(provisionalRequest({ productId: "water", expectedRevision: 2, decision: "approve", approval: approval() }, "manager"));
   assert.equal(review.status, "approved");
   assert.equal(documents.get("openingStockProducts/water").status, "unverified");
   assert.equal(documents.get("provisionalOpeningStockProducts/water/reviews/3").decision, "approve");
@@ -639,4 +643,65 @@ test("manager approval preserves provisional history and a later physical count 
   await api.confirmCount(request({ productId: "water", expectedRevision: started.count.setupRevision, batches: [{ reference: "Shelf", baseQuantity: 20 }] }));
   assert.equal(documents.get("products/water").quantity, 20);
   assert.equal(documents.get("openingStockBalances/water").remainingBaseQuantity, 20);
+});
+
+test("individual-only approval saves drafts, permits individual sales, and leaves stock untouched", async () => {
+  const { api, documents } = fixture({ "users/manager": { role: "manager", active: true } });
+  const initialQuote = await api.quoteProvisionalSale(provisionalQuote());
+  const provisionalSale = await api.submitProvisionalSale(provisionalRequest({
+    ...provisionalQuote().data, idempotencyKey: "individual-review-sale-01",
+    expectedQuoteFingerprint: initialQuote.quoteFingerprint
+  }));
+  const beforeProduct = structuredClone(documents.get("products/water"));
+  const draft = { baseUnit: "Bottle", bulkEnabled: false, bulkUnit: null,
+    unitsPerBulk: null, basePricePesewas: 350, bulkPricePesewas: null };
+  const saved = await api.reviewProvisionalProduct(provisionalRequest({
+    productId: "water", expectedRevision: 1, decision: "draft", approval: draft
+  }, "manager"));
+  assert.equal(saved.status, "needs_review");
+  assert.equal(saved.revision, 1);
+  assert.deepEqual(documents.get("provisionalOpeningStockProducts/water").approvalDraft, draft);
+  assert.equal(documents.has("openingStockProducts/water"), false);
+  for (const invalid of [
+    { ...draft, baseUnit: "" },
+    { ...draft, basePricePesewas: 0 },
+    { ...draft, bulkEnabled: true, bulkUnit: null, unitsPerBulk: 12, bulkPricePesewas: 3200 },
+    { ...draft, bulkEnabled: true, bulkUnit: "Carton", unitsPerBulk: 0, bulkPricePesewas: 3200 },
+    { ...draft, bulkEnabled: true, bulkUnit: "Carton", unitsPerBulk: 12, bulkPricePesewas: null }
+  ]) await rejectsCode(() => api.reviewProvisionalProduct(provisionalRequest({
+    productId: "water", expectedRevision: 1, decision: "approve", approval: invalid
+  }, "manager")), "invalid-argument");
+  await rejectsCode(() => api.reviewProvisionalProduct(provisionalRequest({
+    productId: "water", expectedRevision: 1, decision: "approve", approval: draft
+  }, "sales")), "permission-denied");
+  await api.reviewProvisionalProduct(provisionalRequest({
+    productId: "water", expectedRevision: 1, decision: "approve", approval: draft
+  }, "manager"));
+  const setup = documents.get("openingStockProducts/water");
+  assert.equal(setup.bulkEnabled, false);
+  assert.equal(setup.bulkPricePesewas, null);
+  assert.deepEqual(documents.get("products/water"), beforeProduct);
+  assert.equal(documents.get(`sales/${provisionalSale.saleId}`).items[0].unitPricePesewas, 300);
+  await assert.doesNotReject(() => api.quoteSale(quoteRequest([{ productId: "water", quantity: 2, unit: "base" }] )));
+  await rejectsCode(() => api.quoteSale(quoteRequest([{ productId: "water", quantity: 1, unit: "bulk" }] )), "failed-precondition");
+  const started = await api.startCount(request({ productId: "water", expectedRevision: 1 }));
+  await api.confirmCount(request({ productId: "water", expectedRevision: started.count.setupRevision, batches: [{ reference: "Shelf", baseQuantity: 8 }] }));
+  assert.equal(documents.get("products/water").bulkEnabled, false);
+  assert.equal(documents.get("products/water").bulkSellingPrice, null);
+});
+
+test("legacy setup without bulkEnabled remains bulk-capable and stale review cannot clear a newer revision", async () => {
+  const { api, documents } = fixture({ "users/manager": { role: "manager", active: true } });
+  await api.configureProduct(request());
+  const legacy = documents.get("openingStockProducts/water");
+  documents.set("openingStockProducts/water", (({ bulkEnabled, ...saved }) => saved)(legacy));
+  await assert.doesNotReject(() => api.quoteSale(quoteRequest([{ productId: "water", quantity: 1, unit: "bulk" }])));
+
+  documents.delete("openingStockProducts/water");
+  const quote = await api.quoteProvisionalSale(provisionalQuote());
+  await api.submitProvisionalSale(provisionalRequest({ ...provisionalQuote().data, idempotencyKey: "stale-review-sale-001", expectedQuoteFingerprint: quote.quoteFingerprint }));
+  await api.reviewProvisionalProduct(provisionalRequest({ productId: "water", expectedRevision: 1, decision: "correct", details: provisionalDetails({ unitPricePesewas: 350 }) }, "manager"));
+  await rejectsCode(() => api.reviewProvisionalProduct(provisionalRequest({ productId: "water", expectedRevision: 1, decision: "approve", approval: approval() }, "manager")), "aborted");
+  assert.equal(documents.get("provisionalOpeningStockProducts/water").status, "needs_review");
+  assert.equal(documents.has("openingStockProducts/water"), false);
 });
