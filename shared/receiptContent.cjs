@@ -1,7 +1,7 @@
 const RECEIPT_BUSINESS = Object.freeze({
   name: "Kay-Flo Enterprise",
   address: "Teshie Fertilizer Road",
-  phone: "0241510968",
+  phone: "0241590268 / 0538700336",
   email: "kayflo218@gmail.com",
 });
 
@@ -196,7 +196,7 @@ function buildReceiptText(source = {}, { paperWidthMm = 58 } = {}) {
     leftRight("TOTAL", formatCurrency(receipt.totalAmount), lineWidth),
     "=".repeat(lineWidth),
     "",
-    center("Thank you for your business.", lineWidth),
+    center("Merry Christmas and a Prosperous New Year!", lineWidth),
     "",
     "",
     ""

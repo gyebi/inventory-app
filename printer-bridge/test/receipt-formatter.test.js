@@ -18,6 +18,8 @@ test("58mm receipts wrap long fields without dropping them", () => {
   assert.match(receipt, /Very long item name that must\nremain readable on a narrow\nreceipt/);
   assert.match(receipt, /1 exceptionally long\nunit label x 1\.00/);
   assert.ok(receipt.split("\n").every((line) => line.length <= 32));
+  assert.match(receipt, /Tel: 0241590268 \/ 0538700336/);
+  assert.match(receipt, /Merry Christmas and a Prosperous\n\s*New Year!/);
 });
 
 test("tax-enabled receipts include the complete tax breakdown", () => {
