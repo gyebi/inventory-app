@@ -11,7 +11,10 @@ export const PRINTER_BRIDGE_ERROR_CODES = Object.freeze({
   PRINT_RESULT_UNKNOWN: "print-result-unknown",
   PRINT_JOB_IN_PROGRESS: "print-job-in-progress",
   PRINTER_DISCOVERY_FAILED: "printer-discovery-failed",
+  HELPER_UPDATE_REQUIRED: "helper-update-required",
 });
+
+export const PREPARED_RECEIPT_VERSION = "receipt-content-v1";
 
 function createBridgeError(message, code, details) {
   return Object.assign(new Error(message), { code, details });
@@ -96,8 +99,18 @@ export async function testPrinterBridge(printer) {
 }
 
 export async function printReceiptThroughBridge(receipt) {
+  const status = await requestBridge("/status");
+  const versions = status.capabilities?.preparedReceiptText?.versions;
+
+  if (!Array.isArray(versions) || !versions.includes(PREPARED_RECEIPT_VERSION)) {
+    throw createBridgeError(
+      "This Local Print Service needs a one-time update before it can print the current hosted receipt layout. Update the helper, then try again. Do not retry a receipt whose physical result is uncertain.",
+      PRINTER_BRIDGE_ERROR_CODES.HELPER_UPDATE_REQUIRED,
+    );
+  }
+
   return requestBridge("/print", {
     method: "POST",
-    body: JSON.stringify(receipt),
+    body: JSON.stringify({ preparedReceipt: receipt }),
   });
 }
