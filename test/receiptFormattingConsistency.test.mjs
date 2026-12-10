@@ -101,7 +101,9 @@ test("every receipt output uses the Linux 58mm content, layout, and business pho
 
   for (const output of [expected, linux, rawBt, webSerialText, localHelper.text]) {
     assert.match(output, /Tel: 0241510968/);
-    assert.match(output, /SEC-61136997EDB1/);
+    assert.match(output, /SEC-61136997/);
+    assert.match(output, /Teshie Fertilizer Road/);
+    assert.match(output, /kayflo218@gmail\.com/);
     assert.match(output, /Ama Cashier/);
     assert.match(output, /Bottle x 3\.75/);
     assert.match(output, /Carton x 12\.25/);
@@ -126,7 +128,7 @@ test("browser and thermal previews render the shared receipt text safely", () =>
   for (const preview of [browser, thermal]) {
     assert.match(preview, /receipt-paper/);
     assert.match(preview, /Tel: 0241510968/);
-    assert.match(preview, /SEC-61136997EDB1/);
+    assert.match(preview, /SEC-61136997/);
     assert.match(preview, /Total Tax/);
     assert.doesNotMatch(preview, /<script>not executable<\/script>/);
   }

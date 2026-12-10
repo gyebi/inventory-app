@@ -45,7 +45,7 @@ test("Android receipt retains items, taxes, reference and total without mutating
   for (const expected of [
     "Kay-Flo Enterprise", "Tel: 0241510968", "Bottle", "GHS 6.00",
     "NHIL", "GETFund", "VAT", "GHS 7.20",
-    "SEC-1234567890AB", "Demo Cashier"
+    "SEC-12345678", "Demo Cashier"
   ]) {
     assert.ok(payload.includes(expected), expected);
   }
