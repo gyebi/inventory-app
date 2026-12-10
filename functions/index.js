@@ -10,6 +10,7 @@ const { createSecureSalesService } = require("./services/secureSalesService");
 const { createSecureReceivingService } = require("./services/secureReceivingService");
 const { createLegacyStocktakingService } = require("./services/legacyStocktakingService");
 const { createOpeningStockService } = require("./services/openingStockService");
+const { createPriceChangeService } = require("./services/priceChangeService");
 
 initializeApp();
 
@@ -22,6 +23,7 @@ const secureSalesService = createSecureSalesService({ db, FieldValue, HttpsError
 const secureReceivingService = createSecureReceivingService({ db, FieldValue, HttpsError });
 const legacyStocktakingService = createLegacyStocktakingService({ db, FieldValue, HttpsError });
 const openingStockService = createOpeningStockService({ db, FieldValue, HttpsError });
+const priceChangeService = createPriceChangeService({ db, FieldValue, HttpsError });
 
 function normalizeEmail(value) {
   return String(value || "").trim().toLowerCase();
@@ -406,6 +408,9 @@ exports.submitSecureSale = onCall({ cors: ALLOWED_ORIGINS }, async (request) => 
 
 exports.receiveSecureStock = onCall({ cors: ALLOWED_ORIGINS }, async (request) => {
   return secureReceivingService.receiveSecureStock(request);
+});
+exports.updateProductPrices = onCall({ cors: ALLOWED_ORIGINS }, async (request) => {
+  return priceChangeService.updateProductPrices(request);
 });
 
 exports.recordLegacyStockAdjustment = onCall({ cors: ALLOWED_ORIGINS }, async (request) => legacyStocktakingService.recordLegacyAdjustment(request));
