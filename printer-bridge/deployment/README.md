@@ -27,6 +27,8 @@ After reviewing a passing dry-run, use the same command without `--dry-run`:
 
 It creates `/etc/inventory-printer/printer.conf` (root-readable only), installs the RFCOMM helper and `inventory-rfcomm.service`, and writes the user service to `~/.config/systemd/user/inventory-printer.service`. It resolves the active Node executable with `node -p process.execPath`, so an NVM Node installation is recorded as an absolute executable path in the service.
 
+The bridge code itself remains in the local project checkout. A Firebase Hosting deployment does **not** update this Linux helper. For a bridge update, put the complete approved application revision (including `shared/receiptContent.cjs`) on the Linux machine, run the installer dry-run, then restart the user bridge only during an approved maintenance window.
+
 The installer saves a snapshot under `/etc/inventory-printer/backups/` before every installation and enables both units, but deliberately does **not** start or restart either one. A repeat with the same arguments is safe and produces a fresh rollback point. If an existing `rfcomm0` belongs to another MAC/channel, the installer refuses to proceed.
 
 To restore the latest snapshot (also without starting services):

@@ -21,6 +21,7 @@ function fixture(overrides = {}) {
     "products/water": { name: "Water", quantity: 0, active: true },
     ...overrides
   }));
+  const transactionReads = [];
 
   const db = {
     collection(name) {
@@ -36,6 +37,7 @@ function fixture(overrides = {}) {
       const writes = [];
       const result = await callback({
         async get(ref) {
+          if (ref?.path) transactionReads.push(ref.path);
           if (ref && typeof ref.collection === "string") {
             const docs = [...documents.entries()]
               .filter(([path, value]) => path.startsWith(`${ref.collection}/`) && path.split("/").length === 2 && ref.operator === "==" && value?.[ref.field] === ref.value)
@@ -70,7 +72,7 @@ function fixture(overrides = {}) {
     HttpsError: FakeHttpsError
   });
 
-  return { api, documents };
+  return { api, documents, transactionReads };
 }
 
 const payload = () => ({
@@ -440,6 +442,7 @@ test("eligible unconfigured product commits a base-only provisional sale with im
   });
   const eligibility = await api.provisionalEligibility(provisionalRequest({ productId: "water" }));
   assert.equal(eligibility.eligible, true);
+  assert.equal(eligibility.contractVersion, 2);
   assert.equal(eligibility.details, null);
   const quote = await api.quoteProvisionalSale(provisionalQuote({ paymentMethod: "mobile_money" }));
   assert.equal(quote.sale.items[0].baseQuantity, 2);
@@ -457,6 +460,45 @@ test("eligible unconfigured product commits a base-only provisional sale with im
   assert.equal(documents.get("provisionalOpeningStockProducts/water/revisions/1").source, "cashier_sale");
 });
 
+test("base-only provisional sales may retain known packaging without becoming bulk sales", async () => {
+  const { api, documents } = fixture();
+  const details = provisionalDetails({ bulkUnit: "Pack", unitsPerBulk: 16 });
+  const input = provisionalQuote({ items: [provisionalLine({ quantity: 3, details })] }).data;
+  const quote = await api.quoteProvisionalSale(provisionalRequest(input));
+  assert.equal(quote.sale.items[0].saleUnit, "base");
+  assert.equal(quote.sale.items[0].unit, "Bottle");
+  assert.equal(quote.sale.items[0].baseQuantity, 3);
+  assert.equal(quote.sale.items[0].unitsPerBulk, 16);
+  assert.equal(quote.sale.items[0].unitPricePesewas, 300);
+  assert.equal(quote.sale.subtotalPesewas, 900);
+
+  const payload = { ...input, idempotencyKey: "provisional-packaged-base-001", expectedQuoteFingerprint: quote.quoteFingerprint };
+  const first = await api.submitProvisionalSale(provisionalRequest(payload));
+  assert.deepEqual(await api.submitProvisionalSale(provisionalRequest(payload)), first);
+  assert.deepEqual(documents.get(`sales/${first.saleId}`).items[0].bulkUnit, "Pack");
+  assert.equal(documents.get(`sales/${first.saleId}`).items[0].actualQtySold, 3);
+  assert.equal(documents.get("provisionalOpeningStockProducts/water/revisions/1").details.unitsPerBulk, 16);
+});
+
+test("Functions accept the current POS packaged Bottle payload through quote and submit", async () => {
+  const { buildProvisionalCartLine } = await import("../../js/services/provisionalSaleContract.mjs");
+  const { api, documents } = fixture();
+  const line = buildProvisionalCartLine({
+    productId: "water", quantity: "3", expectedRevision: 0,
+    // This is the frontend form state after selecting Bulk then Base; product
+    // packaging remains while the independently chosen Bottle price is used.
+    draft: { baseUnit: "Bottle", saleUnit: "base", bulkUnit: "Pack", unitsPerBulk: "16", unitPrice: "3.00" }
+  });
+  const quote = await api.quoteProvisionalSale(provisionalRequest({ items: [line], paymentMethod: "cash" }));
+  assert.equal(quote.sale.items[0].baseQuantity, 3);
+  assert.equal(quote.sale.subtotalPesewas, 900);
+  const submitted = await api.submitProvisionalSale(provisionalRequest({
+    items: [line], paymentMethod: "cash", idempotencyKey: "provisional-current-pos-contract-001",
+    expectedQuoteFingerprint: quote.quoteFingerprint
+  }));
+  assert.equal(documents.get(`sales/${submitted.saleId}`).items[0].unitsPerBulk, 16);
+});
+
 test("bulk provisional sales require explicit conversion and revisions remain auditable", async () => {
   const { api, documents } = fixture();
   const bulk = provisionalDetails({ saleUnit: "bulk", bulkUnit: "Carton", unitsPerBulk: 12, unitPricePesewas: 3200 });
@@ -471,6 +513,37 @@ test("bulk provisional sales require explicit conversion and revisions remain au
   assert.equal(documents.get("provisionalOpeningStockProducts/water/revisions/1").details.unitsPerBulk, 12);
   assert.equal(documents.get("provisionalOpeningStockProducts/water/revisions/2").details.unitsPerBulk, 24);
   assert.equal(documents.get(`sales/${[...documents.keys()].find((key) => key.startsWith("sales/POSL-") && documents.get(key).paymentMethod === "card").split("/")[1]}`).items[0].baseQuantity, 24);
+});
+
+test("one provisional product can sell matching base and bulk lines under one revision", async () => {
+  const { api, documents, transactionReads } = fixture();
+  const packaging = { baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 16 };
+  const items = [
+    provisionalLine({ quantity: 3, details: { ...packaging, saleUnit: "bulk", unitPricePesewas: 3200 } }),
+    provisionalLine({ quantity: 3, details: { ...packaging, saleUnit: "base", unitPricePesewas: 300 } })
+  ];
+  const readsBeforeQuote = transactionReads.length;
+  const quote = await api.quoteProvisionalSale(provisionalRequest({ items, paymentMethod: "cash" }));
+  assert.equal(quote.sale.items.length, 2);
+  assert.equal(quote.sale.subtotalPesewas, 10500);
+  assert.deepEqual(quote.sale.items.map((item) => item.baseQuantity), [48, 3]);
+  assert.deepEqual(quote.sale.items.map((item) => item.provisionalRevision), [1, 1]);
+  assert.equal(transactionReads.slice(readsBeforeQuote).filter((path) => path === "provisionalOpeningStockProducts/water").length, 1);
+
+  const payload = { items, paymentMethod: "cash", idempotencyKey: "provisional-base-bulk-001", expectedQuoteFingerprint: quote.quoteFingerprint };
+  const first = await api.submitProvisionalSale(provisionalRequest(payload));
+  assert.deepEqual(await api.submitProvisionalSale(provisionalRequest(payload)), first);
+  const sale = documents.get(`sales/${first.saleId}`);
+  assert.equal(sale.actualQtySold, 51);
+  assert.equal(sale.subtotalPesewas, 10500);
+  assert.equal(documents.get("provisionalOpeningStockProducts/water").revision, 1);
+  assert.equal(documents.get("provisionalOpeningStockProducts/water/revisions/1").detailsByUnit.base.unitPricePesewas, 300);
+  assert.equal(documents.get("provisionalOpeningStockProducts/water/revisions/1").detailsByUnit.bulk.unitsPerBulk, 16);
+
+  const before = structuredClone([...documents.entries()]);
+  const conflicting = [items[0], provisionalLine({ quantity: 1, expectedRevision: 1, details: { ...packaging, saleUnit: "bulk", unitPricePesewas: 3100 } })];
+  await rejectsCode(() => api.quoteProvisionalSale(provisionalRequest({ items: conflicting, paymentMethod: "cash" })), "invalid-argument");
+  assert.deepEqual([...documents.entries()], before);
 });
 
 test("multiple distinct provisional products commit atomically and duplicate or invalid lines do not partially write", async () => {
@@ -525,6 +598,29 @@ test("provisional retries are idempotent and stale concurrent details reject wit
   await api.submitProvisionalSale(provisionalRequest({ ...provisionalQuote({ items: [provisionalLine({ details: changed, expectedRevision: 1 })] }).data, idempotencyKey: "provisional-new-revision-1", expectedQuoteFingerprint: fresh.quoteFingerprint }));
   await rejectsCode(() => api.submitProvisionalSale(provisionalRequest({ ...provisionalQuote({ items: [provisionalLine({ expectedRevision: 1 })] }).data, idempotencyKey: "provisional-stale-quote-01", expectedQuoteFingerprint: stale.quoteFingerprint })), "aborted");
   assert.equal(documents.get("provisionalOpeningStockProducts/water").revision, 2);
+});
+
+test("existing provisional records accept compatible base packaging and keep retries/revisions stable", async () => {
+  const existingBulk = provisionalDetails({ saleUnit: "bulk", bulkUnit: "Pack", unitsPerBulk: 16, unitPricePesewas: 3200 });
+  const { api, documents } = fixture({
+    "provisionalOpeningStockProducts/water": {
+      productId: "water", status: "needs_review", revision: 4, salesStarted: true,
+      latest: existingBulk
+    }
+  });
+  const base = provisionalDetails({ saleUnit: "base", bulkUnit: "Pack", unitsPerBulk: 16, unitPricePesewas: 300 });
+  const input = provisionalQuote({ items: [provisionalLine({ quantity: 3, expectedRevision: 4, details: base })] }).data;
+  const quote = await api.quoteProvisionalSale(provisionalRequest(input));
+  assert.equal(quote.sale.items[0].baseQuantity, 3);
+  assert.equal(quote.sale.items[0].provisionalRevision, 5);
+  const payload = { ...input, idempotencyKey: "provisional-existing-record-001", expectedQuoteFingerprint: quote.quoteFingerprint };
+  const first = await api.submitProvisionalSale(provisionalRequest(payload));
+  assert.deepEqual(await api.submitProvisionalSale(provisionalRequest(payload)), first);
+  const record = documents.get("provisionalOpeningStockProducts/water");
+  assert.equal(record.revision, 5);
+  assert.equal(record.latestByUnit.bulk.unitPricePesewas, 3200);
+  assert.equal(record.latestByUnit.base.unitPricePesewas, 300);
+  assert.equal(documents.get("provisionalOpeningStockProducts/water/revisions/5").source, "cashier_sale");
 });
 
 test("manager approval preserves provisional history and a later physical count does not deduct prior provisional sales", async () => {

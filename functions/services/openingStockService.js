@@ -4,6 +4,8 @@ const crypto = require("node:crypto");
 const { createSaleTaxHelpers } = require("./saleTaxHelpers");
 
 function createOpeningStockService({ db, FieldValue, HttpsError }) {
+  const PROVISIONAL_SHARED_PACKAGING_CONTRACT_VERSION = 2;
+
   function fail(code, message) {
     throw new HttpsError(code, message);
   }
@@ -272,6 +274,21 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     };
   }
 
+  function provisionalPackaging(value, baseUnit) {
+    const hasBulkUnit = value.bulkUnit != null;
+    const hasUnitsPerBulk = value.unitsPerBulk != null;
+    if (hasBulkUnit !== hasUnitsPerBulk) {
+      fail("invalid-argument", "Bulk unit and conversion must be supplied together.");
+    }
+    if (!hasBulkUnit) return { bulkUnit: null, unitsPerBulk: null };
+    const bulkUnit = shortLabel(value.bulkUnit, "Bulk unit");
+    const unitsPerBulk = boundedInteger(value.unitsPerBulk, "Units per bulk", 1, 1000000);
+    if (baseUnit.toLowerCase() === bulkUnit.toLowerCase() && unitsPerBulk !== 1) {
+      fail("invalid-argument", "Identical base and bulk labels require a conversion of one.");
+    }
+    return { bulkUnit, unitsPerBulk };
+  }
+
   function provisionalDetails(value) {
     if (!value || typeof value !== "object" || Array.isArray(value) ||
         Object.keys(value).some((key) => ![
@@ -287,18 +304,14 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     const unitPricePesewas = boundedInteger(
       value.unitPricePesewas, "Selling price", 1, 1000000000
     );
-    if (saleUnit === "base") {
-      if (value.bulkUnit != null || value.unitsPerBulk != null) {
-        fail("invalid-argument", "Base-only sales cannot include a bulk conversion.");
-      }
-      return { baseUnit, saleUnit, unitPricePesewas, bulkUnit: null, unitsPerBulk: null };
+    // Packaging is product metadata, not an instruction to sell bulk. Base
+    // lines may preserve known packaging so a base and bulk line can share an
+    // immutable conversion, while a product with no packaging remains valid.
+    const packaging = provisionalPackaging(value, baseUnit);
+    if (saleUnit === "bulk" && !packaging.bulkUnit) {
+      fail("invalid-argument", "Bulk sales require a bulk unit and conversion.");
     }
-    const bulkUnit = shortLabel(value.bulkUnit, "Bulk unit");
-    const unitsPerBulk = boundedInteger(value.unitsPerBulk, "Units per bulk", 1, 1000000);
-    if (baseUnit.toLowerCase() === bulkUnit.toLowerCase() && unitsPerBulk !== 1) {
-      fail("invalid-argument", "Identical base and bulk labels require a conversion of one.");
-    }
-    return { baseUnit, saleUnit, bulkUnit, unitsPerBulk, unitPricePesewas };
+    return { baseUnit, saleUnit, ...packaging, unitPricePesewas };
   }
 
   function sameProvisionalDetails(left, right) {
@@ -306,6 +319,62 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       left.saleUnit === right.saleUnit && left.bulkUnit === right.bulkUnit &&
       left.unitsPerBulk === right.unitsPerBulk &&
       left.unitPricePesewas === right.unitPricePesewas;
+  }
+
+  function latestDetailsByUnit(provisional) {
+    if (provisional?.latestByUnit && typeof provisional.latestByUnit === "object" &&
+        !Array.isArray(provisional.latestByUnit)) {
+      return { ...provisional.latestByUnit };
+    }
+    return provisional?.latest?.saleUnit ? { [provisional.latest.saleUnit]: provisional.latest } : {};
+  }
+
+  function assertConsistentProvisionalPackaging(details) {
+    const configured = details.filter((entry) => entry.bulkUnit != null || entry.unitsPerBulk != null);
+    if (configured.some((entry) => !entry.bulkUnit || !Number.isSafeInteger(entry.unitsPerBulk))) {
+      fail("invalid-argument", "Provisional packaging must include a bulk label and a whole conversion.");
+    }
+    if (configured.length < 2) return;
+    const first = configured[0];
+    if (configured.some((entry) => entry.baseUnit !== first.baseUnit || entry.bulkUnit !== first.bulkUnit || entry.unitsPerBulk !== first.unitsPerBulk)) {
+      fail("failed-precondition", "Conflicting provisional packaging needs an explicit correction before checkout.");
+    }
+  }
+
+  function provisionalRevisionPlan(eligible) {
+    const groups = new Map();
+    eligible.forEach((entry) => {
+      const group = groups.get(entry.line.productId) || [];
+      group.push(entry);
+      groups.set(entry.line.productId, group);
+    });
+    const plans = new Map();
+    groups.forEach((entries, id) => {
+      const provisional = entries[0].provisional;
+      const expectedRevision = entries[0].line.expectedRevision;
+      if (entries.some((entry) => entry.line.expectedRevision !== expectedRevision)) {
+        fail("invalid-argument", "All provisional lines for one product must use the same revision.");
+      }
+      const current = latestDetailsByUnit(provisional);
+      const requested = entries.map((entry) => entry.line.details);
+      const hasBothUnits = new Set(requested.map((entry) => entry.saleUnit)).size === 2;
+      if (hasBothUnits && requested.some((entry) => !entry.bulkUnit || !Number.isSafeInteger(entry.unitsPerBulk))) {
+        fail("invalid-argument", "Base and bulk lines for one provisional product must both include the same packaging details.");
+      }
+      // Replacing a line at the current revision is an explicit correction.
+      // Keep the other unit, if any, as the packaging constraint; never let a
+      // base edit silently change the existing bulk line (or vice versa).
+      const retained = Object.entries(current)
+        .filter(([unit]) => !requested.some((entry) => entry.saleUnit === unit))
+        .map(([, entry]) => entry);
+      assertConsistentProvisionalPackaging([...retained, ...requested]);
+      const changed = requested.some((entry) => !sameProvisionalDetails(current[entry.saleUnit], entry));
+      const latestByUnit = changed ? { ...current, ...Object.fromEntries(requested.map((entry) => [entry.saleUnit, entry])) } : current;
+      assertConsistentProvisionalPackaging(Object.values(latestByUnit));
+      const revision = changed ? expectedRevision + 1 : provisional.revision;
+      plans.set(id, { revision, changed, latestByUnit, latest: latestByUnit.bulk || latestByUnit.base || null });
+    });
+    return plans;
   }
 
   function activeSeller(profile) {
@@ -375,6 +444,22 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     return { profile, product, provisional, provisionalRef: provisionalDoc.ref };
   }
 
+  async function eligibleProvisionalLines(transaction, uid, lines) {
+    // Multiple sale units can share a product. Read its shared provisional
+    // revision once, then attach that exact snapshot to each of its lines.
+    const productIds = [...new Set(lines.map((line) => line.productId))];
+    const eligibility = new Map(await Promise.all(productIds.map(async (id) => [
+      id, await assertProvisionalEligibility(transaction, { uid, productId: id })
+    ])));
+    return lines.map((line) => {
+      const current = eligibility.get(line.productId);
+      if ((current.provisional?.revision || 0) !== line.expectedRevision) {
+        fail("aborted", "Provisional details changed. Reload before confirming the sale.");
+      }
+      return { ...current, line };
+    });
+  }
+
   function provisionalQuoteInput(data) {
     if (!data || typeof data !== "object" || Array.isArray(data) ||
         Object.keys(data).some((key) => !["items", "paymentMethod"].includes(key))) {
@@ -392,10 +477,12 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
         fail("invalid-argument", "Invalid provisional sale line.");
       }
       const id = productId(item.productId);
-      if (seen.has(id)) fail("invalid-argument", "Combine duplicate provisional product lines.");
-      seen.add(id);
+      const details = provisionalDetails(item.details);
+      const key = `${id}\u0000${details.saleUnit}`;
+      if (seen.has(key)) fail("invalid-argument", "Combine duplicate provisional product and unit lines.");
+      seen.add(key);
       return { productId: id, quantity: boundedInteger(item.quantity, "Quantity", 1, 1000000),
-        details: provisionalDetails(item.details),
+        details,
         expectedRevision: boundedInteger(item.expectedRevision, "Revision", 0, 1000000000) };
     });
     return {
@@ -409,18 +496,15 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     if (!uid) fail("unauthenticated", "Sign in before reviewing a sale.");
     const input = provisionalQuoteInput(request.data);
     return db.runTransaction(async (transaction) => {
-      const eligible = await Promise.all(input.items.map(async (line) => {
-        const current = await assertProvisionalEligibility(transaction, { uid, productId: line.productId });
-        if ((current.provisional?.revision || 0) !== line.expectedRevision) fail("aborted", "Provisional details changed. Reload before confirming the sale.");
-        return { ...current, line };
-      }));
+      const eligible = await eligibleProvisionalLines(transaction, uid, input.items);
       const taxDoc = await transaction.get(db.collection("settings").doc("tax"));
       if (!taxDoc.exists) fail("failed-precondition", "Business tax settings must be saved first.");
       const tax = normalizedTax(taxDoc.data());
       let subtotalPesewas = 0;
+      const plans = provisionalRevisionPlan(eligible);
       const revisions = [];
       const items = eligible.map(({ product, provisional, line }) => {
-        const revision = sameProvisionalDetails(provisional?.latest, line.details) ? provisional.revision : line.expectedRevision + 1;
+        const revision = plans.get(line.productId).revision;
         const baseQuantity = line.details.saleUnit === "bulk" ? safeMultiply(line.quantity, line.details.unitsPerBulk, "Base quantity") : line.quantity;
         const lineTotalPesewas = safeMultiply(line.details.unitPricePesewas, line.quantity, "Line total");
         subtotalPesewas = safeAdd(subtotalPesewas, lineTotalPesewas, "Subtotal");
@@ -453,7 +537,9 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     if (!request.data || Object.keys(request.data).length !== 1) fail("invalid-argument", "Invalid provisional eligibility request.");
     return db.runTransaction(async (transaction) => {
       const { provisional } = await assertProvisionalEligibility(transaction, { uid, productId: id });
-      return { eligible: true, expectedRevision: provisional?.revision || 0, details: provisional?.latest || null };
+      return { eligible: true, contractVersion: PROVISIONAL_SHARED_PACKAGING_CONTRACT_VERSION,
+        expectedRevision: provisional?.revision || 0, details: provisional?.latest || null,
+        detailsByUnit: latestDetailsByUnit(provisional) };
     });
   }
 
@@ -961,30 +1047,30 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
         if (saved.uid !== uid || saved.fingerprint !== fingerprint || !saved.response) fail("already-exists", "This idempotency key was already used with a different sale.");
         return saved.response;
       }
-      const eligible = await Promise.all(input.quoteData.items.map(async (line) => {
-        const current = await assertProvisionalEligibility(transaction, { uid, productId: line.productId });
-        if ((current.provisional?.revision || 0) !== line.expectedRevision) fail("aborted", "Provisional details changed. Reload before confirming the sale.");
-        return { ...current, line };
-      }));
+      const eligible = await eligibleProvisionalLines(transaction, uid, input.quoteData.items);
       const profile = eligible[0].profile;
       const taxDoc = await transaction.get(db.collection("settings").doc("tax"));
       if (!taxDoc.exists) fail("failed-precondition", "Business tax settings must be saved first.");
       const calculatedTax = calculateTax(quote.sale.subtotalPesewas, normalizedTax(taxDoc.data()));
-      const revisions = eligible.map(({ provisional, line }) => sameProvisionalDetails(provisional?.latest, line.details) ? provisional.revision : line.expectedRevision + 1);
+      const plans = provisionalRevisionPlan(eligible);
+      const revisions = input.quoteData.items.map((line) => plans.get(line.productId).revision);
       if (quote.sale.items.some((item, index) => item.provisionalRevision !== revisions[index]) ||
           hash(JSON.stringify({ input: input.quoteData, revisions, items: quote.sale.items, calculatedTax })) !== quote.quoteFingerprint) {
         fail("failed-precondition", "Provisional details, tax settings, or eligibility changed. Review the refreshed checkout before confirming.");
       }
       const createdBy = actor(profile, uid);
       const committedAt = new Date().toISOString();
-      eligible.forEach(({ provisional, provisionalRef, line }, index) => {
-        const revisionNumber = revisions[index];
-        if (!sameProvisionalDetails(provisional?.latest, line.details)) {
-          const revision = { productId: line.productId, revision: revisionNumber, details: line.details,
-            source: "cashier_sale", enteredBy: createdBy, enteredAt: committedAt };
-          transaction.set(provisionalRef.collection("revisions").doc(String(revisionNumber)), { ...revision, serverEnteredAt: FieldValue.serverTimestamp() });
-          transaction.set(provisionalRef, { productId: line.productId, status: "needs_review", revision: revisionNumber,
-            latest: line.details, latestSource: "cashier_sale", latestEnteredBy: createdBy,
+      const writtenProducts = new Set();
+      eligible.forEach(({ provisional, provisionalRef, line }) => {
+        if (writtenProducts.has(line.productId)) return;
+        writtenProducts.add(line.productId);
+        const plan = plans.get(line.productId);
+        if (plan.changed) {
+          const revision = { productId: line.productId, revision: plan.revision, details: plan.latest,
+            detailsByUnit: plan.latestByUnit, source: "cashier_sale", enteredBy: createdBy, enteredAt: committedAt };
+          transaction.set(provisionalRef.collection("revisions").doc(String(plan.revision)), { ...revision, serverEnteredAt: FieldValue.serverTimestamp() });
+          transaction.set(provisionalRef, { productId: line.productId, status: "needs_review", revision: plan.revision,
+            latest: plan.latest, latestByUnit: plan.latestByUnit, latestSource: "cashier_sale", latestEnteredBy: createdBy,
             createdBy: provisional?.createdBy || createdBy, createdAt: provisional?.createdAt || FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(), salesStarted: true }, { merge: true });
         } else {
@@ -1099,15 +1185,22 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
         return { committed: true, status: "needs_review", revision: provisional.revision, draftRevision };
       }
       const nextRevision = provisional.revision + 1;
+      const latestByUnit = input.decision === "correct"
+        ? { ...latestDetailsByUnit(provisional), [input.details.saleUnit]: input.details }
+        : latestDetailsByUnit(provisional);
+      if (input.decision === "correct") {
+        assertConsistentProvisionalPackaging(Object.values(latestByUnit));
+      }
       const revision = { productId: input.productId, revision: nextRevision,
         details: input.decision === "correct" ? input.details : provisional.latest,
+        detailsByUnit: latestByUnit,
         approval: input.decision === "approve" ? input.approval : null,
         source: "review", decision: input.decision, enteredBy: reviewer,
         enteredAt: reviewedAt, replacesRevision: provisional.revision };
       transaction.set(provisionalRef.collection("revisions").doc(String(nextRevision)), { ...revision, serverEnteredAt: FieldValue.serverTimestamp() });
       transaction.set(provisionalRef.collection("reviews").doc(String(nextRevision)), { ...revision, reviewedBy: reviewer, reviewedAt, serverReviewedAt: FieldValue.serverTimestamp() });
       if (input.decision === "correct") {
-        transaction.update(provisionalRef, { revision: nextRevision, latest: input.details, latestSource: "review", latestEnteredBy: reviewer, updatedAt: FieldValue.serverTimestamp() });
+        transaction.update(provisionalRef, { revision: nextRevision, latest: input.details, latestByUnit, latestSource: "review", latestEnteredBy: reviewer, updatedAt: FieldValue.serverTimestamp() });
         return { committed: true, status: "needs_review", revision: nextRevision };
       }
       // Both prices are explicit reviewer input. In particular, do not derive a
@@ -1118,7 +1211,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
         approvedBy: uid, approvedFromProvisionalRevision: nextRevision,
         createdBy: uid, createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp()
       });
-      transaction.update(provisionalRef, { status: "approved", revision: nextRevision, latest: provisional.latest,
+      transaction.update(provisionalRef, { status: "approved", revision: nextRevision, latest: provisional.latest, latestByUnit,
         latestSource: "review", latestEnteredBy: reviewer, approvedSetupRevision: 1,
         updatedAt: FieldValue.serverTimestamp() });
       return { committed: true, status: "approved", revision: nextRevision, setupRevision: 1 };

@@ -113,7 +113,8 @@ test("Web Serial submits fixed tests and representative synthetic sale receipts 
 
   assert.equal(port.writes.length, 3, "a completed receipt may be explicitly reprinted");
   assert.deepEqual([...port.writes[0].slice(0, 2)], [0x1b, 0x40]);
-  assert.match(new TextDecoder().decode(port.writes[0]), /JYAANO WEB SERIAL TEST/);
+  assert.match(new TextDecoder().decode(port.writes[0]), /TEST-WEB-SERIAL/);
+  assert.match(new TextDecoder().decode(port.writes[0]), /Tel: 0241510968/);
   assert.match(new TextDecoder().decode(port.writes[1]), /Synthetic Rice/);
   assert.match(new TextDecoder().decode(port.writes[1]), /SALE-SYNTH-001/);
   assert.equal(printer.getStatus().submission, "submitted");

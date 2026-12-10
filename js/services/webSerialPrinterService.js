@@ -60,12 +60,20 @@ function withTimeout(promise, timeoutMs, message) {
 }
 
 function createTestReceiptText() {
-  return [
-    "JYAANO WEB SERIAL TEST",
-    "MPT-II / 58 mm candidate",
-    "This is a printer test only.",
-    "No sale was recorded.",
-  ].join("\n");
+  return generateReceiptText({
+    receiptId: "TEST-WEB-SERIAL",
+    date: "Printer test only",
+    cashier: "Test",
+    items: [{
+      name: "Printer test only - no sale recorded",
+      quantity: 1,
+      unit: "item",
+      unitPrice: 0,
+      total: 0,
+    }],
+    tax: { enabled: false },
+    totalAmount: 0,
+  }, { paperWidthMm: 58 });
 }
 
 /**
@@ -204,7 +212,7 @@ export function createWebSerialPrinter({
     const writer = port.writable.getWriter();
     const payload = new Uint8Array([
       0x1b, 0x40,
-      ...encode(`${text}\n\n\n`),
+      ...encode(`${text.trimEnd()}\n\n\n`),
     ]);
     const job = {
       label,
@@ -252,7 +260,11 @@ export function createWebSerialPrinter({
   }
 
   function printSaleReceipt(sale) {
-    return submitText(generateReceiptText(sale), `receipt ${sale?.id || ""}`.trim());
+    const preferences = getWebSerialPrinterPreferences(storage);
+    return submitText(
+      generateReceiptText(sale, { paperWidthMm: preferences.paperWidthMm }),
+      `receipt ${sale?.id || ""}`.trim()
+    );
   }
 
   function printTestReceipt() {

@@ -72,22 +72,24 @@ function fieldError(errors, field) {
 }
 
 function renderProvisionalReview(entry) {
-  const latest = entry.latest || {};
+  const detailsByUnit = entry.latestByUnit || (entry.latest?.saleUnit ? { [entry.latest.saleUnit]: entry.latest } : {});
+  const latest = entry.latest || detailsByUnit.bulk || detailsByUnit.base || {};
   const prefix = `review-${entry.productId}`;
   const product = state.products.find((item) => item.id === entry.productId);
   const name = product?.name || entry.productId;
   const draft = reviewDraft(entry);
   const errors = reviewErrors.get(entry.productId) || {};
-  const latestUnit = latest.saleUnit === "bulk" ? latest.bulkUnit : latest.baseUnit;
-  const latestPrice = latest.unitPricePesewas ? Number(latest.unitPricePesewas) / 100 : 0;
-  const bulkSummary = latest.saleUnit === "bulk"
-    ? `${latest.unitsPerBulk || "?"} ${latest.baseUnit || "individual units"} per ${latest.bulkUnit || "bulk unit"}`
-    : "No bulk price was submitted";
+  const cashierBase = detailsByUnit.base;
+  const cashierBulk = detailsByUnit.bulk;
+  const packaging = cashierBulk || cashierBase || latest;
+  const bulkSummary = packaging.bulkUnit
+    ? `${packaging.unitsPerBulk || "?"} ${packaging.baseUnit || "individual units"} per ${packaging.bulkUnit}`
+    : "No bulk packaging was submitted";
   return `<div class="card" data-review-product="${escapeHtml(entry.productId)}"><h4>${escapeHtml(name)}</h4>
     <section class="review-submission" aria-label="Cashier submission">
       <strong>Cashier submission — read only</strong>
       <p class="field-hint">Revision ${Number(entry.revision || 0)} · submitted by ${escapeHtml(latest?.enteredBy?.fullName || entry.latestEnteredBy?.fullName || "staff")}</p>
-      <dl class="review-summary"><dt>Individual unit</dt><dd>${escapeHtml(latest.baseUnit || "Not supplied")}</dd><dt>Individual price submitted</dt><dd>${latest.saleUnit === "base" ? `GHS ${latestPrice.toFixed(2)}` : "Not submitted"}</dd><dt>Bulk price submitted</dt><dd>${latest.saleUnit === "bulk" ? `GHS ${latestPrice.toFixed(2)}` : "Not submitted"}</dd><dt>Sale submitted</dt><dd>${escapeHtml(`${latest.saleUnit || "individual"}: ${latestUnit || "unit"}`)}</dd><dt>Bulk details</dt><dd>${escapeHtml(bulkSummary)}</dd></dl>
+      <dl class="review-summary"><dt>Individual unit</dt><dd>${escapeHtml(packaging.baseUnit || "Not supplied")}</dd><dt>Individual price submitted</dt><dd>${cashierBase?.unitPricePesewas ? `GHS ${(Number(cashierBase.unitPricePesewas) / 100).toFixed(2)}` : "Not submitted"}</dd><dt>Bulk price submitted</dt><dd>${cashierBulk?.unitPricePesewas ? `GHS ${(Number(cashierBulk.unitPricePesewas) / 100).toFixed(2)}` : "Not submitted"}</dd><dt>Bulk details</dt><dd>${escapeHtml(bulkSummary)}</dd></dl>
     </section>
     <section class="review-approval" aria-label="Approval form">
       <h5>Approve selling details</h5>

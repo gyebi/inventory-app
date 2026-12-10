@@ -16,6 +16,9 @@ const {
   discoverWindowsSerialPorts,
 } = require("./services/windowsSerialDiscovery");
 
+const PREPARED_RECEIPT_VERSION = "receipt-content-v1";
+const MAX_PREPARED_RECEIPT_BYTES = 32768;
+
 let runtimeConfig = loadPrinterConfig();
 let printer = createPrinter(runtimeConfig.printer, {
   listPrinters: discoverWindowsPrinters,
@@ -141,6 +144,49 @@ function printReceipt(receipt, callback) {
   printer.print(text, callback);
 }
 
+function validatePreparedReceipt(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { error: "Prepared receipt data is required." };
+  }
+
+  if (value.version !== PREPARED_RECEIPT_VERSION) {
+    return { error: "Unsupported prepared receipt version." };
+  }
+
+  if (typeof value.receiptId !== "string" || !value.receiptId.trim()) {
+    return { error: "Prepared receipt reference is required." };
+  }
+
+  if (typeof value.text !== "string" || !value.text.trim()) {
+    return { error: "Prepared receipt text is required." };
+  }
+
+  // This is a text-only printer protocol. Reject controls instead of allowing
+  // receipt fields to inject ESC/POS commands into an installed helper.
+  if (!/^[\n -~]*$/.test(value.text)) {
+    return { error: "Prepared receipt contains unsupported control characters." };
+  }
+
+  const text = value.text.replace(/\r\n?/g, "\n");
+  if (Buffer.byteLength(text, "ascii") > MAX_PREPARED_RECEIPT_BYTES) {
+    return { error: "Prepared receipt is too large." };
+  }
+
+  return {
+    value: {
+      receiptId: Array.from(value.receiptId, (character) => {
+        const code = character.charCodeAt(0);
+        return code >= 32 && code <= 126 ? character : " ";
+      }).join("").trim(),
+      text,
+    },
+  };
+}
+
+function printPreparedReceipt(preparedReceipt, callback) {
+  printer.print(preparedReceipt.text, callback);
+}
+
 async function getPrinterStatus() {
   const status = await Promise.resolve().then(() => printer.getStatus());
 
@@ -155,7 +201,7 @@ function createTestReceipt() {
   return {
     businessName: "Kay-Flo Enterprise",
     businessAddress: "P. O. Box ...",
-    businessPhone: "+233-000-000-0000",
+    businessPhone: "0241510968",
     businessEmail: "kay-flowent@gmail.com",
     receiptId: "TEST-001",
     date: new Date().toLocaleString(),
@@ -170,9 +216,17 @@ function createTestReceipt() {
       },
     ],
     tax: {
-      enabled: false,
+      enabled: true,
+      subtotal: 10,
+      nhilRate: 2.5,
+      nhilAmount: 0.25,
+      getfundRate: 2.5,
+      getfundAmount: 0.25,
+      vatRate: 15,
+      vatAmount: 1.5,
+      taxAmount: 2,
     },
-    totalAmount: 10,
+    totalAmount: 12,
   };
 }
 
@@ -184,6 +238,12 @@ async function handleGetStatus(res, origin) {
     service: {
       port: runtimeConfig.port || bridgeConfig.port,
       configFileLoaded: true,
+    },
+    capabilities: {
+      preparedReceiptText: {
+        versions: [PREPARED_RECEIPT_VERSION],
+        maxBytes: MAX_PREPARED_RECEIPT_BYTES,
+      },
     },
     printer: printerStatus,
     config: runtimeConfig.printer,
@@ -360,13 +420,42 @@ async function handleRequest(req, res) {
     }
 
     if (req.method === "POST" && pathname === "/print") {
-      return readJsonBody(req, (error, receipt) => {
+      return readJsonBody(req, (error, body) => {
         if (error) {
           return sendJson(res, 400, {
             ok: false,
             error: "Invalid JSON",
           }, origin);
         }
+
+        if (body?.preparedReceipt) {
+          const prepared = validatePreparedReceipt(body.preparedReceipt);
+          if (prepared.error) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: prepared.error,
+              errorCode: "invalid-prepared-receipt",
+            }, origin);
+          }
+
+          return printPreparedReceipt(prepared.value, (printError, result) => {
+            if (printError) {
+              return sendJson(res, 500, {
+                ok: false,
+                ...toPrinterErrorPayload(printError),
+              }, origin);
+            }
+
+            console.log(`Prepared receipt ${prepared.value.receiptId} printed`);
+            return sendJson(res, 200, {
+              ok: true,
+              message: "Print job accepted by the local print service. Confirm the physical receipt.",
+              printJob: result || null,
+            }, origin);
+          });
+        }
+
+        const receipt = body;
 
         if (!receipt.receiptId || !Array.isArray(receipt.items)) {
           return sendJson(res, 400, {
@@ -407,15 +496,18 @@ async function handleRequest(req, res) {
   }
 }
 
-function startServer() {
+function startServer(options = {}) {
+  if (options.runtimeConfig) runtimeConfig = options.runtimeConfig;
+  if (options.printer) printer = options.printer;
+
   const server = http.createServer((req, res) => {
     void handleRequest(req, res);
   });
 
   // Loopback-only is intentional: this bridge is not a network print service.
-  server.listen(runtimeConfig.port || bridgeConfig.port, "127.0.0.1", () => {
+  server.listen(options.port ?? runtimeConfig.port ?? bridgeConfig.port, "127.0.0.1", () => {
     console.log(
-      `Inventory Print Service running on http://127.0.0.1:${runtimeConfig.port || bridgeConfig.port}`
+      `Inventory Print Service running on http://127.0.0.1:${server.address().port}`
     );
   });
   return server;
@@ -431,5 +523,8 @@ module.exports = {
   isAllowedOrigin,
   isAuthorizedRequest,
   isLoopbackAddress,
+  PREPARED_RECEIPT_VERSION,
+  MAX_PREPARED_RECEIPT_BYTES,
+  validatePreparedReceipt,
   startServer,
 };

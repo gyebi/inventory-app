@@ -52,6 +52,8 @@ const keeper = await client("keeper", fixtureUsers.keeper.email);
 const productId = `opening-stock-water-${suffix}`;
 const provisionalProductId = `provisional-opening-water-${suffix}`;
 const provisionalBulkProductId = `provisional-opening-juice-${suffix}`;
+const provisionalMixedProductId = `provisional-opening-mixed-${suffix}`;
+const provisionalKnownPackagingProductId = `provisional-opening-known-packaging-${suffix}`;
 
 try {
   const secure = await getDoc(doc(admin.db, "settings", "secureSales"));
@@ -60,7 +62,9 @@ try {
   if (!tax.exists()) throw new Error("This guarded opening-stock integration requires existing saved tax settings; it never seeds shared settings.");
   await Promise.all([
     setDoc(doc(admin.db, "products", provisionalProductId), { name: "Synthetic provisional water", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() }),
-    setDoc(doc(admin.db, "products", provisionalBulkProductId), { name: "Synthetic provisional juice", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() })
+    setDoc(doc(admin.db, "products", provisionalBulkProductId), { name: "Synthetic provisional juice", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() }),
+    setDoc(doc(admin.db, "products", provisionalMixedProductId), { name: "Synthetic provisional mixed units", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() }),
+    setDoc(doc(admin.db, "products", provisionalKnownPackagingProductId), { name: "Synthetic provisional known packaging", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() })
   ]);
   const provisionalCheck = await sales.call("checkProvisionalOpeningStockEligibility")({ productId: provisionalProductId });
   assert.equal(provisionalCheck.data.eligible, true);
@@ -87,6 +91,44 @@ try {
   assert.equal(provisionalRecord.data()?.items?.[1]?.baseQuantity, 24);
   assert.equal((await getDoc(doc(admin.db, "provisionalOpeningStockProducts", provisionalProductId))).data()?.revision, 1);
   assert.equal((await getDoc(doc(admin.db, "provisionalOpeningStockProducts", provisionalBulkProductId))).data()?.revision, 1);
+  // Base and bulk are distinct sale lines. They share the product packaging
+  // while preserving the independently entered Bottle and Pack prices.
+  const sharedPackaging = { baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 16 };
+  const mixedItems = [
+    { productId: provisionalMixedProductId, quantity: 3, details: { ...sharedPackaging, saleUnit: "bulk", unitPricePesewas: 3200 }, expectedRevision: 0 },
+    { productId: provisionalMixedProductId, quantity: 3, details: { ...sharedPackaging, saleUnit: "base", unitPricePesewas: 300 }, expectedRevision: 0 }
+  ];
+  const mixedQuote = await sales.call("quoteProvisionalOpeningStockSale")({ items: mixedItems, paymentMethod: "cash" });
+  assert.equal(mixedQuote.data.sale.subtotalPesewas, 10500);
+  assert.deepEqual(mixedQuote.data.sale.items.map((item) => item.baseQuantity), [48, 3]);
+  const mixedPayload = { idempotencyKey: `provisional-mixed-sale-${suffix}`, items: mixedItems, paymentMethod: "cash", expectedQuoteFingerprint: mixedQuote.data.quoteFingerprint };
+  const mixedSale = await sales.call("submitProvisionalOpeningStockSale")(mixedPayload);
+  assert.deepEqual((await sales.call("submitProvisionalOpeningStockSale")(mixedPayload)).data, mixedSale.data);
+  assert.equal(mixedSale.data.sale.actualQtySold, 51);
+  const mixedRecord = await getDoc(doc(admin.db, "provisionalOpeningStockProducts", provisionalMixedProductId));
+  assert.equal(mixedRecord.data()?.revision, 1);
+  assert.equal(mixedRecord.data()?.latestByUnit?.base?.unitPricePesewas, 300);
+  assert.equal(mixedRecord.data()?.latestByUnit?.bulk?.unitPricePesewas, 3200);
+
+  // A later Bottle-only purchase may retain this product's known Pack
+  // conversion. It is still a base sale and must not multiply quantity.
+  const knownBulk = { ...sharedPackaging, saleUnit: "bulk", unitPricePesewas: 3200 };
+  const knownBulkItems = [{ productId: provisionalKnownPackagingProductId, quantity: 1, details: knownBulk, expectedRevision: 0 }];
+  const knownBulkQuote = await sales.call("quoteProvisionalOpeningStockSale")({ items: knownBulkItems, paymentMethod: "cash" });
+  await sales.call("submitProvisionalOpeningStockSale")({ idempotencyKey: `provisional-known-bulk-${suffix}`, items: knownBulkItems, paymentMethod: "cash", expectedQuoteFingerprint: knownBulkQuote.data.quoteFingerprint });
+  const knownEligibility = await sales.call("checkProvisionalOpeningStockEligibility")({ productId: provisionalKnownPackagingProductId });
+  assert.equal(knownEligibility.data.contractVersion, 2);
+  assert.equal(knownEligibility.data.detailsByUnit.bulk.unitsPerBulk, 16);
+  const knownBaseItems = [{ productId: provisionalKnownPackagingProductId, quantity: 3, details: { ...sharedPackaging, saleUnit: "base", unitPricePesewas: 300 }, expectedRevision: 1 }];
+  const knownBaseQuote = await sales.call("quoteProvisionalOpeningStockSale")({ items: knownBaseItems, paymentMethod: "cash" });
+  assert.equal(knownBaseQuote.data.sale.items[0].baseQuantity, 3);
+  assert.equal(knownBaseQuote.data.sale.items[0].unitPricePesewas, 300);
+  const knownBasePayload = { idempotencyKey: `provisional-known-base-${suffix}`, items: knownBaseItems, paymentMethod: "cash", expectedQuoteFingerprint: knownBaseQuote.data.quoteFingerprint };
+  const knownBaseSale = await sales.call("submitProvisionalOpeningStockSale")(knownBasePayload);
+  assert.deepEqual((await sales.call("submitProvisionalOpeningStockSale")(knownBasePayload)).data, knownBaseSale.data);
+  assert.equal(knownBaseSale.data.sale.actualQtySold, 3);
+  assert.equal((await getDoc(doc(admin.db, "provisionalOpeningStockProducts", provisionalKnownPackagingProductId))).data()?.revision, 2);
+
   const individualApproval = { baseUnit: "Bottle", bulkEnabled: false, bulkUnit: null, unitsPerBulk: null, basePricePesewas: 300, bulkPricePesewas: null };
   const savedDraft = await manager.call("reviewProvisionalOpeningStockProduct")({ productId: provisionalProductId, expectedRevision: 1, decision: "draft", approval: individualApproval });
   assert.equal(savedDraft.data.status, "needs_review");
@@ -158,7 +200,7 @@ try {
   assert.equal(resolvePersistedProductSellingPrice(afterSaleProduct, "base"), 3);
   assert.equal(resolvePersistedProductSellingPrice(afterSaleProduct, "bulk"), 36);
   await assert.rejects(() => setDoc(doc(sales.db, "openingStockBalances", productId), { productId, totalBaseQuantity: 999 }), (error) => error.code === "permission-denied");
-  console.log(`PASS: atomic provisional base-plus-bulk sale/retry/review/direct-write denial plus approved opening-stock setup, quote, count lock, activation/reload, and normal sale balance verified in ${DEMO_EMULATOR_PROJECT_ID}.`);
+  console.log(`PASS: provisional no-pack base, bulk, packaged base, and mixed base-plus-bulk sales/retries/revisions plus review/direct-write denial and approved opening-stock activation verified in ${DEMO_EMULATOR_PROJECT_ID}.`);
 } finally {
   await Promise.all(apps.map(async (app) => { await terminate(getFirestore(app)); await deleteApp(app); }));
 }
