@@ -416,7 +416,7 @@ function renderSales(error = "") {
   renderPage(`
     <div class="page-title">
       <h2>💰 Record Sale</h2>
-      <p>Choose a product, unit type, and quantity to complete a sale.</p>
+      <p>Choose a product, unit type, and quantity to complete a sale. Prices are tax inclusive when that option is enabled in Tax Settings; base and bulk prices remain independent.</p>
     </div>
 
     ${error ? `<div class="message error">${error}</div>` : ""}
@@ -456,6 +456,8 @@ function renderSales(error = "") {
           <label for="qty">Quantity (${quantityUnitLabel})</label>
           <input id="qty" class="number-field" type="number" inputmode="numeric" min="1" step="1" enterkeyhint="done">
         </div>
+
+        <p class="field-hint">${state.settings?.tax?.pricingBasis === "inclusive" ? "Tax inclusive: the entered unit price already includes applicable taxes." : "Tax exclusive: applicable taxes are added to the entered unit price at checkout."}</p>
 
         <button class="sale-add-button" type="button" onclick="addSaleCartItem()" ${unresolvedCheckout ? "disabled" : ""}>Add to cart</button>`}
       </div>
@@ -703,10 +705,11 @@ async function confirmSale() {
     const tax = confirmation.sale?.taxBreakdown;
     const authoritativeTotals = (confirmation.secure || confirmation.openingStock || confirmation.provisionalOpeningStock) ? `
       <div class="sale-confirmation-totals">
-        <span>Subtotal <b>${app.formatReceiptCurrency(confirmation.sale.subtotalAmount)}</b></span>
+        <span>${tax.pricingBasis === "inclusive" ? "Net (tax included)" : "Subtotal"} <b>${app.formatReceiptCurrency(confirmation.sale.subtotalAmount)}</b></span>
         <span>NHIL (${Number(tax.nhilRate || 0).toFixed(1)}%) <b>${app.formatReceiptCurrency(tax.nhilAmount)}</b></span>
         <span>GETFund (${Number(tax.getfundRate || 0).toFixed(1)}%) <b>${app.formatReceiptCurrency(tax.getfundAmount)}</b></span>
         <span>VAT (${Number(tax.vatRate || 0).toFixed(1)}%) <b>${app.formatReceiptCurrency(tax.vatAmount)}</b></span>
+        ${tax.pricingBasis === "inclusive" ? "<span><b>Taxes are included in the final payable total.</b></span>" : ""}
         <strong>Final payable total <b>${app.formatReceiptCurrency(confirmation.sale.totalAmount)}</b></strong>
       </div>
     ` : `<strong>${app.formatReceiptCurrency(getCartTotal())}</strong>`;

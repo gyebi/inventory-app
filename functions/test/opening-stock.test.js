@@ -230,6 +230,37 @@ test("opening-stock quote calculates approved prices and taxes without writes", 
   assert.deepEqual([...documents.entries()], before);
 });
 
+test("approved and provisional opening quotes preserve inclusive gross snapshots", async () => {
+  const { api, documents } = fixture({
+    "settings/tax": { enabled: true, taxMode: "standard", vatRate: 15, nhilRate: 2.5, getfundRate: 2.5, withholdingVatRate: 7, pricingBasis: "inclusive" }
+  });
+  await api.configureProduct(request());
+  const approved = await api.quoteSale(quoteRequest([{ productId: "water", quantity: 1, unit: "base" }]));
+  assert.equal(approved.sale.totalAmountPesewas, 300);
+  assert.equal(approved.sale.netAmountPesewas + Math.round(approved.sale.taxBreakdown.taxAmount * 100), 300);
+  assert.equal(approved.sale.pricingBasis, "inclusive");
+  const approvedCommit = await api.submitSale(request({
+    idempotencyKey: "inclusive-opening-sale-001", items: [{ productId: "water", quantity: 1, unit: "base" }],
+    paymentMethod: "cash", expectedQuoteFingerprint: approved.quoteFingerprint
+  }, "sales"));
+  assert.equal(documents.get(`sales/${approvedCommit.saleId}`).grossAmountPesewas, 300);
+
+  // Use a separate unconfigured product so authoritative classification still
+  // exercises the provisional path rather than client-supplied source labels.
+  documents.set("products/provisional-water", { name: "Provisional water", quantity: 0, active: true });
+  const provisional = await api.quoteProvisionalSale(provisionalRequest({
+    items: [{ productId: "provisional-water", quantity: 1, details: provisionalDetails(), expectedRevision: 0 }], paymentMethod: "cash"
+  }));
+  assert.equal(provisional.sale.totalAmountPesewas, 300);
+  assert.equal(provisional.sale.netAmountPesewas + Math.round(provisional.sale.taxBreakdown.taxAmount * 100), 300);
+  assert.equal(provisional.sale.pricingBasis, "inclusive");
+  const provisionalCommit = await api.submitProvisionalSale(provisionalRequest({
+    idempotencyKey: "inclusive-provisional-sale-001", items: [{ productId: "provisional-water", quantity: 1, details: provisionalDetails(), expectedRevision: 0 }],
+    paymentMethod: "cash", expectedQuoteFingerprint: provisional.quoteFingerprint
+  }));
+  assert.equal(documents.get(`sales/${provisionalCommit.saleId}`).grossAmountPesewas, 300);
+});
+
 test("opening-stock quote fingerprint is stable and detects setup and tax changes", async () => {
   const { api, documents } = fixture();
   await api.configureProduct(request());

@@ -71,6 +71,7 @@ function getTaxBreakdown(sale = {}) {
     getfundAmount: amount(breakdown.getfundAmount),
     taxAmount: amount(breakdown.taxAmount),
     enabled: breakdown.enabled !== false,
+    pricingBasis: breakdown.pricingBasis || sale.pricingBasis || "exclusive",
   };
 }
 
@@ -184,11 +185,12 @@ function buildReceiptText(source = {}, { paperWidthMm = 58 } = {}) {
   lines.push("-".repeat(lineWidth));
 
   if (receipt.tax.enabled) {
-    lines.push(leftRight("Subtotal", formatCurrency(receipt.tax.subtotal), lineWidth));
+    lines.push(leftRight(receipt.tax.pricingBasis === "inclusive" ? "Net (tax included)" : "Subtotal", formatCurrency(receipt.tax.subtotal), lineWidth));
     lines.push(leftRight(`NHIL ${formatTaxRate(receipt.tax.nhilRate)}`, formatCurrency(receipt.tax.nhilAmount), lineWidth));
     lines.push(leftRight(`GETFund ${formatTaxRate(receipt.tax.getfundRate)}`, formatCurrency(receipt.tax.getfundAmount), lineWidth));
     lines.push(leftRight(`VAT ${formatTaxRate(receipt.tax.vatRate)}`, formatCurrency(receipt.tax.vatAmount), lineWidth));
     lines.push(leftRight("Total Tax", formatCurrency(receipt.tax.taxAmount), lineWidth));
+    if (receipt.tax.pricingBasis === "inclusive") lines.push(center("TAXES INCLUDED IN TOTAL", lineWidth));
   }
 
   lines.push(

@@ -141,6 +141,7 @@ function createSecureSalesService({ db, FieldValue, HttpsError, now = () => new 
       paymentMethod, subtotalPesewas, totalAmountPesewas,
       taxBreakdown: {
         enabled: taxBreakdown.enabled, taxMode: taxBreakdown.taxMode, effectiveDate: taxBreakdown.effectiveDate,
+        pricingBasis: taxBreakdown.pricingBasis, pricingCalculationVersion: taxBreakdown.pricingCalculationVersion,
         vatRateBasisPoints: taxBreakdown.vatRateBasisPoints, nhilRateBasisPoints: taxBreakdown.nhilRateBasisPoints,
         getfundRateBasisPoints: taxBreakdown.getfundRateBasisPoints, withholdingVatRateBasisPoints: taxBreakdown.withholdingVatRateBasisPoints,
         taxAmountPesewas: taxBreakdown.taxAmountPesewas
@@ -225,8 +226,8 @@ function createSecureSalesService({ db, FieldValue, HttpsError, now = () => new 
       const committedAt = now().toISOString();
       const createdBy = { uid, fullName: profile.fullName || profile.displayName || profile.username || uid, username: profile.username || "", role: profile.role };
       const quoteFingerprint = createQuoteFingerprint({ paymentMethod: payload.paymentMethod, items, subtotalPesewas, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas });
-      const returnedSale = { id: saleRef?.id || null, committed: commit, createdAt: committedAt, committedAt, currency: "GHS", paymentMethod: payload.paymentMethod, createdBy, items, subtotalPesewas, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas, quoteFingerprint };
-      const response = { saleId: saleRef?.id || null, committed: commit, committedAt, currency: "GHS", paymentMethod: payload.paymentMethod, createdBy, items, subtotalPesewas, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas, quoteFingerprint, sale: returnedSale };
+      const returnedSale = { id: saleRef?.id || null, committed: commit, createdAt: committedAt, committedAt, currency: "GHS", paymentMethod: payload.paymentMethod, createdBy, items, subtotalPesewas: taxBreakdown.subtotalPesewas, netAmountPesewas: taxBreakdown.netAmountPesewas, grossAmountPesewas: taxBreakdown.grossAmountPesewas, pricingBasis: taxBreakdown.pricingBasis, pricingCalculationVersion: taxBreakdown.pricingCalculationVersion, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas, quoteFingerprint };
+      const response = { saleId: saleRef?.id || null, committed: commit, committedAt, currency: "GHS", paymentMethod: payload.paymentMethod, createdBy, items, subtotalPesewas: taxBreakdown.subtotalPesewas, netAmountPesewas: taxBreakdown.netAmountPesewas, grossAmountPesewas: taxBreakdown.grossAmountPesewas, pricingBasis: taxBreakdown.pricingBasis, pricingCalculationVersion: taxBreakdown.pricingCalculationVersion, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas, quoteFingerprint, sale: returnedSale };
 
       if (!commit) return response;
       if (payload.expectedQuoteFingerprint !== quoteFingerprint) fail("failed-precondition", "Prices or taxes changed after the checkout quote. Review the updated server totals and confirm again.");
@@ -244,7 +245,10 @@ function createSecureSalesService({ db, FieldValue, HttpsError, now = () => new 
         ...response, schemaVersion: 3, inventorySchemaVersion: 2, idempotencyKeyHash: requestHash,
         productId: items.length === 1 ? items[0].productId : null, product: items.length === 1 ? items[0].name : "Multiple Items", qty: items.length === 1 ? items[0].quantity : items.length,
         saleUnit: items.length === 1 ? items[0].unit : "mixed", saleUnitType: items.length === 1 ? items[0].unit : "mixed", actualQtySold: items.reduce((sum, item) => add(sum, item.baseQuantity, "sale quantity"), 0),
-        subtotalAmount: subtotalPesewas / 100, totalAmount: taxBreakdown.totalAmountPesewas / 100, taxBreakdown: legacyTax(taxBreakdown), taxSettingsSnapshot: taxBreakdown,
+        subtotalAmount: taxBreakdown.subtotalPesewas / 100, netAmountPesewas: taxBreakdown.netAmountPesewas, grossAmountPesewas: taxBreakdown.grossAmountPesewas,
+        netAmount: taxBreakdown.netAmountPesewas / 100, grossAmount: taxBreakdown.grossAmountPesewas / 100,
+        pricingBasis: taxBreakdown.pricingBasis, pricingCalculationVersion: taxBreakdown.pricingCalculationVersion,
+        totalAmount: taxBreakdown.totalAmountPesewas / 100, taxBreakdown: legacyTax(taxBreakdown), taxSettingsSnapshot: taxBreakdown,
         syncStatus: "synced", cloudSyncedAt: committedAt, createdAt: committedAt, serverCreatedAt: FieldValue.serverTimestamp()
       });
       transaction.set(requestRef, { schemaVersion: 2, uid, requestFingerprint, saleId: saleRef.id, response, createdAt: committedAt, serverCreatedAt: FieldValue.serverTimestamp() });

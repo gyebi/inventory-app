@@ -11,7 +11,9 @@ const defaultTaxSettings = {
   getfundRate: 2.5,
   withholdingVatRate: 7,
   effectiveDate: null,
-  taxMode: "standard"
+  taxMode: "standard",
+  pricingBasis: "exclusive",
+  pricingCalculationVersion: 2
 };
 
 export function normalizeTaxSettings(taxSettings = {}) {
@@ -24,7 +26,11 @@ export function normalizeTaxSettings(taxSettings = {}) {
     getfundRate: Number(taxSettings.getfundRate ?? defaultTaxSettings.getfundRate),
     withholdingVatRate: Number(taxSettings.withholdingVatRate ?? defaultTaxSettings.withholdingVatRate),
     effectiveDate: taxSettings.effectiveDate || null,
-    taxMode: taxSettings.taxMode || defaultTaxSettings.taxMode
+    taxMode: taxSettings.taxMode || defaultTaxSettings.taxMode,
+    // Old hosted documents have no field and deliberately retain exclusive
+    // behaviour until an authorised user explicitly changes this setting.
+    pricingBasis: taxSettings.pricingBasis === "inclusive" ? "inclusive" : "exclusive",
+    pricingCalculationVersion: 2
   };
 }
 

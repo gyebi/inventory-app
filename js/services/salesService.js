@@ -154,7 +154,9 @@ const getTaxDefaults = () => ({
   getfundRate: 2.5,
   withholdingVatRate: 7,
   effectiveDate: null,
-  taxMode: "standard"
+  taxMode: "standard",
+  pricingBasis: "exclusive",
+  pricingCalculationVersion: 2
 });
 
 const normalizeTaxSettings = (taxSettings = {}) => {
@@ -169,58 +171,47 @@ const normalizeTaxSettings = (taxSettings = {}) => {
     getfundRate: Number(taxSettings.getfundRate ?? defaults.getfundRate),
     withholdingVatRate: Number(taxSettings.withholdingVatRate ?? defaults.withholdingVatRate),
     taxMode: String(taxSettings.taxMode || defaults.taxMode),
-    effectiveDate: taxSettings.effectiveDate || null
+    effectiveDate: taxSettings.effectiveDate || null,
+    pricingBasis: taxSettings.pricingBasis === "inclusive" ? "inclusive" : "exclusive",
+    pricingCalculationVersion: 2
   };
 };
 
 const calculateTaxBreakdown = (subtotal, taxSettings = {}) => {
   const settings = normalizeTaxSettings(taxSettings);
-  const baseAmount = Number(subtotal || 0);
+  // Keep legacy-browser drafts compatible with callable sales: use integer
+  // pesewas and the same largest-remainder allocation rule.
+  const enteredPesewas = Math.round(Number(subtotal || 0) * 100);
+  const rate = (value) => Math.round(Number(value || 0) * 100);
+  const output = (net, vat, nhil, getfund) => {
+    const taxPesewas = vat + nhil + getfund;
+    const totalPesewas = settings.pricingBasis === "inclusive" ? enteredPesewas : net + taxPesewas;
+    return { subtotal: net / 100, netAmount: net / 100, grossAmount: totalPesewas / 100,
+      vatRate: settings.vatRate, nhilRate: settings.nhilRate, getfundRate: settings.getfundRate,
+      withholdingVatRate: settings.withholdingVatRate,
+      vatAmount: vat / 100, nhilAmount: nhil / 100, getfundAmount: getfund / 100,
+      withholdingVatAmount: Math.round(net * rate(settings.withholdingVatRate) / 10000) / 100,
+      taxAmount: taxPesewas / 100, totalAmount: totalPesewas / 100,
+      subtotalPesewas: net, netAmountPesewas: net, grossAmountPesewas: totalPesewas,
+      taxAmountPesewas: taxPesewas, totalAmountPesewas: totalPesewas,
+      pricingBasis: settings.pricingBasis, pricingCalculationVersion: 2,
+      taxMode: settings.taxMode, enabled: settings.enabled && settings.taxMode !== "exempt", effectiveDate: settings.effectiveDate };
+  };
 
   if (!settings.enabled || settings.taxMode === "exempt") {
-    return {
-      subtotal: baseAmount,
-      vatRate: settings.vatRate,
-      nhilRate: settings.nhilRate,
-      getfundRate: settings.getfundRate,
-      withholdingVatRate: settings.withholdingVatRate,
-      vatAmount: 0,
-      nhilAmount: 0,
-      getfundAmount: 0,
-      withholdingVatAmount: 0,
-      taxAmount: 0,
-      totalAmount: baseAmount,
-      taxMode: settings.taxMode,
-      enabled: false,
-      effectiveDate: settings.effectiveDate
-    };
+    return { ...output(enteredPesewas, 0, 0, 0), enabled: false };
   }
 
-  const chargeableVatRate = settings.taxMode === "zeroRated" ? 0 : settings.vatRate;
-  const chargeableNhilRate = settings.taxMode === "zeroRated" ? 0 : settings.nhilRate;
-  const chargeableGetfundRate = settings.taxMode === "zeroRated" ? 0 : settings.getfundRate;
-  const vatAmount = baseAmount * (chargeableVatRate / 100);
-  const nhilAmount = baseAmount * (chargeableNhilRate / 100);
-  const getfundAmount = baseAmount * (chargeableGetfundRate / 100);
-  const withholdingVatAmount = baseAmount * (settings.withholdingVatRate / 100);
-  const taxAmount = vatAmount + nhilAmount + getfundAmount;
-
-  return {
-    subtotal: baseAmount,
-    vatRate: settings.vatRate,
-    nhilRate: settings.nhilRate,
-    getfundRate: settings.getfundRate,
-    withholdingVatRate: settings.withholdingVatRate,
-    vatAmount,
-    nhilAmount,
-    getfundAmount,
-    withholdingVatAmount,
-    taxAmount,
-    totalAmount: baseAmount + taxAmount,
-    taxMode: settings.taxMode,
-    enabled: true,
-    effectiveDate: settings.effectiveDate
-  };
+  const rates = settings.taxMode === "zeroRated" ? [0, 0, 0] : [rate(settings.vatRate), rate(settings.nhilRate), rate(settings.getfundRate)];
+  if (settings.pricingBasis !== "inclusive") return output(enteredPesewas,
+    Math.round(enteredPesewas * rates[0] / 10000), Math.round(enteredPesewas * rates[1] / 10000), Math.round(enteredPesewas * rates[2] / 10000));
+  const net = Math.floor(enteredPesewas * 10000 / (10000 + rates.reduce((sum, value) => sum + value, 0)));
+  const parts = rates.map((value, index) => ({ index, whole: Math.floor(net * value / 10000), remainder: (net * value) % 10000 }));
+  let remaining = enteredPesewas - net - parts.reduce((sum, part) => sum + part.whole, 0);
+  parts.sort((left, right) => right.remainder - left.remainder || left.index - right.index);
+  while (remaining-- > 0) parts[(enteredPesewas - net - 1 - remaining) % parts.length].whole += 1;
+  const components = [0, 0, 0]; parts.forEach((part) => { components[part.index] = part.whole; });
+  return output(net, ...components);
 };
 
 const resolveSaleUnitType = (product, unit) => {
@@ -256,6 +247,7 @@ const createLegacySale = (cartItems = [], paymentMethod = "Cash") => {
   const saleDrafts = [];
   let totalAmount = 0;
   let profit = 0;
+  let totalCost = 0;
   let hasUnknownAllocatedCost = false;
 
   if (!Array.isArray(cartItems) || cartItems.length === 0) {
@@ -333,9 +325,13 @@ const createLegacySale = (cartItems = [], paymentMethod = "Cash") => {
 
     totalAmount += itemTotal;
     profit += itemProfit;
+    totalCost += unitCostPrice * quantity;
   }
 
   const taxBreakdown = calculateTaxBreakdown(totalAmount, taxSettings);
+  // In inclusive mode the entered total contains a tax liability. Profit is
+  // always net revenue less known cost, never gross proceeds less cost.
+  profit = taxBreakdown.netAmount - totalCost;
 
   const sale = /** @type {any} */ ({
     id: createSaleId(),
@@ -350,7 +346,13 @@ const createLegacySale = (cartItems = [], paymentMethod = "Cash") => {
       actualQtySold: item.actualQtySold,
       batchAllocations: item.batchAllocations
     })),
-    subtotalAmount: totalAmount,
+    subtotalAmount: taxBreakdown.subtotal,
+    netAmount: taxBreakdown.netAmount,
+    grossAmount: taxBreakdown.grossAmount,
+    netAmountPesewas: taxBreakdown.netAmountPesewas,
+    grossAmountPesewas: taxBreakdown.grossAmountPesewas,
+    pricingBasis: taxBreakdown.pricingBasis,
+    pricingCalculationVersion: taxBreakdown.pricingCalculationVersion,
     taxBreakdown,
     totalAmount: taxBreakdown.totalAmount,
     paymentMethod: normalizedPaymentMethod,

@@ -47,7 +47,10 @@ const defaultState = {
       getfundRate: 2.5,
       withholdingVatRate: 7,
       effectiveDate: null,
-      taxMode: "standard"
+      taxMode: "standard",
+      // A missing persisted field is still treated as exclusive by services.
+      pricingBasis: "exclusive",
+      pricingCalculationVersion: 2
     }
   }
 };
