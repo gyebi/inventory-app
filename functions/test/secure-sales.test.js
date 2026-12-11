@@ -126,6 +126,20 @@ test("idempotent retry returns the original result and conflicting payload is re
   await reject(() => secureSales.submitSecureSale(request({ items: [{ productId: "water", quantity: 1, unit: "base" }], expectedQuoteFingerprint: first.quoteFingerprint })), "already-exists");
 });
 
+test("inclusive secure quote and saved receipt snapshot retain gross while extracting integer taxes", async () => {
+  const { db, service: secureSales } = service({
+    "settings/tax": { ...seed()["settings/tax"], pricingBasis: "inclusive" },
+    "products/water": { ...seed()["products/water"], sellingPricePesewas: 101 }
+  });
+  const result = await submitQuoted(secureSales, request({ items: [{ productId: "water", quantity: 1, unit: "base" }] }));
+  assert.equal(result.totalAmountPesewas, 101);
+  assert.equal(result.taxBreakdown.netAmountPesewas + result.taxBreakdown.taxAmountPesewas, 101);
+  const sale = db.documents.get(`sales/${result.saleId}`);
+  assert.equal(sale.pricingBasis, "inclusive");
+  assert.equal(sale.grossAmountPesewas, 101);
+  assert.equal(sale.taxBreakdown.pricingBasis, "inclusive");
+});
+
 test("concurrent last-stock requests cannot oversell batches or aggregate quantity", async () => {
   const { db, service: secureSales } = service({
     "products/water": { name: "Water", active: true, inventorySchemaVersion: 2, pricingStatus: "approved", sellingPricePesewas: 600, unitsPerBulk: 10, quantity: 1, sellableQuantity: 1 },

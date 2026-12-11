@@ -157,3 +157,17 @@ test("shared receipt text sanitises optional and user-controlled fields before r
   assert.match(text, /Cashier:\s+Unknown/);
   assert.ok(text.split("\n").every((line) => line.length <= 32));
 });
+
+test("inclusive receipts use their saved snapshot while historical exclusive receipts do not change", () => {
+  const inclusive = generateReceiptText({
+    ...sale, totalAmount: 1.01, subtotalAmount: 0.84,
+    taxBreakdown: { ...sale.taxBreakdown, subtotal: 0.84, vatAmount: 0.13, nhilAmount: 0.02, getfundAmount: 0.02, taxAmount: 0.17, pricingBasis: "inclusive" }
+  }, { paperWidthMm: 58 });
+  const historical = generateReceiptText({
+    ...sale, taxBreakdown: { ...sale.taxBreakdown, pricingBasis: "exclusive" }
+  }, { paperWidthMm: 58 });
+  assert.match(inclusive, /TAXES INCLUDED IN TOTAL/);
+  assert.match(inclusive, /Net \(tax included\)/);
+  assert.doesNotMatch(historical, /TAXES INCLUDED IN TOTAL/);
+  assert.match(historical, /Subtotal/);
+});

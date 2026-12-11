@@ -9,7 +9,9 @@ const defaultTaxSettings = {
   getfundRate: 2.5,
   withholdingVatRate: 7,
   effectiveDate: "",
-  taxMode: "standard"
+  taxMode: "standard",
+  pricingBasis: "exclusive",
+  pricingCalculationVersion: 2
 };
 
 function getTaxSettings() {
@@ -49,6 +51,15 @@ function renderTaxSettings(error = "", values = getTaxSettings()) {
           <option value="exempt" ${current.taxMode === "exempt" ? "selected" : ""}>Exempt</option>
           <option value="zeroRated" ${current.taxMode === "zeroRated" ? "selected" : ""}>Zero Rated</option>
         </select>
+      </div>
+
+      <div class="form-row">
+        <label for="pricingBasis">Entered selling prices</label>
+        <select id="pricingBasis">
+          <option value="exclusive" ${current.pricingBasis !== "inclusive" ? "selected" : ""}>Tax exclusive — tax is added at checkout</option>
+          <option value="inclusive" ${current.pricingBasis === "inclusive" ? "selected" : ""}>Tax inclusive — entered prices already include tax</option>
+        </select>
+        <small class="field-hint">Changing this affects future quotes only. Existing sales and receipts keep their saved figures. With tax-inclusive prices, the final payable amount is the entered price × quantity and included taxes are extracted.</small>
       </div>
 
       <div class="form-row">
@@ -92,6 +103,7 @@ async function saveTaxSettings(event) {
   const getfundRate = Number(document.getElementById("getfundRate")?.value || 0);
   const withholdingVatRate = Number(document.getElementById("withholdingVatRate")?.value || 0);
   const effectiveDate = document.getElementById("effectiveDate")?.value || "";
+  const pricingBasis = /** @type {HTMLSelectElement|null} */ (document.getElementById("pricingBasis"))?.value === "inclusive" ? "inclusive" : "exclusive";
 
   if (vatRate < 0 || nhilRate < 0 || getfundRate < 0 || withholdingVatRate < 0) {
     renderTaxSettings("Tax rates cannot be negative.");
@@ -107,7 +119,9 @@ async function saveTaxSettings(event) {
       nhilRate,
       getfundRate,
       withholdingVatRate,
-      effectiveDate
+      effectiveDate,
+      pricingBasis,
+      pricingCalculationVersion: 2
     }
   };
 

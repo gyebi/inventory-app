@@ -107,7 +107,9 @@ const defaultState = {
       getfundRate: 2.5,
       withholdingVatRate: 7,
       effectiveDate: null,
-      taxMode: "standard"
+      taxMode: "standard",
+      pricingBasis: "exclusive",
+      pricingCalculationVersion: 2
     }
   }
 };

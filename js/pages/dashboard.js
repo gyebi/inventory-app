@@ -189,6 +189,13 @@ function getDashboardSaleAmount(sale) {
   return Number.isFinite(amount) ? amount : getSaleItems(sale).reduce((sum, item) => sum + Number(item.total || 0), 0);
 }
 
+// Tax is a liability rather than product revenue. Prefer the saved net amount
+// on v2 pricing documents; historical documents keep their released total.
+function getReportRevenue(sale) {
+  const amount = Number(sale?.netAmount ?? sale?.subtotalAmount ?? sale?.totalAmount ?? 0);
+  return Number.isFinite(amount) ? amount : 0;
+}
+
 function formatStockQuantity(product) {
   return `${getSellableQuantity(product)} ${product.baseUnit || "units"}`;
 }
@@ -506,17 +513,24 @@ function buildSalesByProductReport() {
     return `<div class="card">No sales recorded yet.</div>`;
   }
 
-  return buildTableMarkup(
-    ["Product", "Base Units Sold", "Bulk Units Sold", "Sales Amount", "Profit", "Transactions"],
-    groupedSales.map((entry) => [
-      entry.name,
-      `${entry.baseUnits} ${entry.baseUnit}(s)`,
-      `${entry.bulkUnits} ${entry.bulkUnit}(s)`,
-      formatReceiptCurrency(entry.amount),
-      formatReportProfit(entry.profit),
-      String(entry.transactions)
-    ])
-  );
+  const grossCollections = groupedSales.reduce((total, entry) => total + entry.amount, 0);
+
+  return `
+    ${buildTableMarkup(
+      ["Product", "Base Units Sold", "Bulk Units Sold", "Gross collections (including tax)", "Profit", "Transactions"],
+      groupedSales.map((entry) => [
+        entry.name,
+        `${entry.baseUnits} ${entry.baseUnit}(s)`,
+        `${entry.bulkUnits} ${entry.bulkUnit}(s)`,
+        formatReceiptCurrency(entry.amount),
+        formatReportProfit(entry.profit),
+        String(entry.transactions)
+      ])
+    )}
+    <div class="card report-total-card">
+      <strong>Gross collections (including tax):</strong> ${formatReceiptCurrency(grossCollections)}
+    </div>
+  `;
 }
 
 function buildSalesPeriodReport() {
@@ -557,7 +571,7 @@ function buildSalesBySalesPersonReport() {
         getSaleTimestamp(sale),
         getSalePersonName(sale),
         getSalePrimaryName(sale),
-        formatReceiptCurrency(sale.totalAmount),
+        formatReceiptCurrency(getReportRevenue(sale)),
         formatReportProfit(getSaleProfit(sale))
       ])
   );
@@ -1172,7 +1186,7 @@ function buildSalesPeriodSummary(sales, label, matcher) {
     summary.transactions += 1;
     summary.units += getSaleBaseUnitsSold(sale);
     summary.bulkUnits += getSaleBulkUnitsSold(sale);
-    summary.amount += Number(sale.totalAmount || 0);
+    summary.amount += getReportRevenue(sale);
     const profit = getSaleProfit(sale);
     if (profit === null) {
       summary.profitUnknown = true;
