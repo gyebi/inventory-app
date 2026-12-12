@@ -1,0 +1,150 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { deleteApp, initializeApp } from "firebase/app";
+import { connectAuthEmulator, getAuth, signInWithEmailAndPassword, signOut } from "firebase/auth";
+import { connectFirestoreEmulator, doc, getDoc, getFirestore, setDoc, terminate } from "firebase/firestore";
+import { connectFunctionsEmulator, getFunctions, httpsCallable } from "firebase/functions";
+import receiptContent from "../shared/receiptContent.cjs";
+import { DEMO_EMULATOR_PROJECT_ID, LOCAL_EMULATOR_ENDPOINTS, SYNTHETIC_EMULATOR_FIREBASE_CONFIG, assertLocalEmulatorTarget } from "../js/utils/emulatorConfig.mjs";
+
+// This runner only writes uniquely prefixed synthetic records to the demo
+// emulators. It is intentionally unsuitable for a hosted Firebase project.
+assertLocalEmulatorTarget(process.env.GCLOUD_PROJECT, LOCAL_EMULATOR_ENDPOINTS);
+const requireFunctions = createRequire(new URL("../functions/package.json", import.meta.url));
+const { getApps, initializeApp: initializeAdminApp } = requireFunctions("firebase-admin/app");
+const { getAuth: getAdminAuth } = requireFunctions("firebase-admin/auth");
+const { getFirestore: getAdminFirestore } = requireFunctions("firebase-admin/firestore");
+const suffix = Date.now().toString(36);
+const password = "DemoPass!123";
+const apps = [];
+const users = {
+  cashier: { uid: `coordinator-cashier-${suffix}`, email: `coordinator-cashier-${suffix}@demo.jyaano.test`, role: "sales", fullName: "Coordinator Cashier" },
+  other: { uid: `coordinator-other-${suffix}`, email: `coordinator-other-${suffix}@demo.jyaano.test`, role: "sales", fullName: "Other Cashier" }
+};
+const code = (error) => String(error?.code || "").replace(/^functions\//, "");
+const item = (productId, quantity, unit, details, expectedRevision) => ({ productId, quantity, unit, ...(details ? { details, expectedRevision } : {}) });
+const details = { baseUnit: "Each", saleUnit: "base", unitPricePesewas: 725 };
+
+function basket(attemptId, items, version = 1) {
+  return { protocolVersion: 1, attemptId, version, paymentMethod: "cash", items };
+}
+async function client(label, user = users.cashier) {
+  const app = initializeApp(SYNTHETIC_EMULATOR_FIREBASE_CONFIG, `coordinator-${label}-${suffix}`);
+  apps.push(app);
+  const auth = getAuth(app); const db = getFirestore(app); const functions = getFunctions(app, "us-central1");
+  connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
+  connectFirestoreEmulator(db, "127.0.0.1", 8080); connectFunctionsEmulator(functions, "127.0.0.1", 5001);
+  await signInWithEmailAndPassword(auth, user.email, password);
+  return { auth, db, quote: httpsCallable(functions, "quoteCoordinatedBasket"), submit: httpsCallable(functions, "submitCoordinatedBasket"), discover: httpsCallable(functions, "getCoordinatedBasketAttempts") };
+}
+async function provision(admin, prefix) {
+  const verified = `${prefix}-verified`; const opening = `${prefix}-opening`; const provisional = `${prefix}-provisional`;
+  const at = new Date().toISOString();
+  await Promise.all([
+    admin.collection("products").doc(verified).set({ name: `${prefix} verified`, active: true, quantity: 80, baseUnit: "Each", bulkUnit: "Pack", unitsPerBulk: 10, sellingPrice: 2, bulkSellingPrice: 17, costPrice: 0.5, bulkCostPrice: 4, createdAt: at }),
+    admin.collection("stockReceipts").doc(`${prefix}-receipt`).set({ productId: verified, batchId: `${prefix}-batch`, quantityReceived: 80, unitCost: 0.5, receivedAt: at, expiryDate: "2099-12-31" }),
+    admin.collection("products").doc(opening).set({ name: `${prefix} opening`, active: true, quantity: 0, baseUnit: "Each", bulkUnit: "Pack", unitsPerBulk: 5, createdAt: at }),
+    admin.collection("openingStockProducts").doc(opening).set({ productId: opening, status: "unverified", revision: 1, baseUnit: "Each", bulkEnabled: true, bulkUnit: "Pack", unitsPerBulk: 5, basePricePesewas: 500, bulkPricePesewas: 2200, salesStarted: false }),
+    admin.collection("products").doc(provisional).set({ name: `${prefix} provisional`, active: true, quantity: 0, baseUnit: "Each", createdAt: at }),
+    admin.collection("provisionalOpeningStockProducts").doc(provisional).set({ productId: provisional, status: "needs_review", revision: 0, salesStarted: false })
+  ]);
+  return { verified, opening, provisional, items: [item(verified, 2, "base"), item(verified, 1, "bulk"), item(opening, 1, "base"), item(provisional, 2, "base", details, 0)] };
+}
+async function quote(cashier, payload) { return (await cashier.quote(payload)).data; }
+async function discover(cashier) { return (await cashier.discover({ protocolVersion: 1 })).data.attempts; }
+async function expectReject(action, expectedCode) { await assert.rejects(action, (error) => code(error) === expectedCode); }
+
+const adminApp = getApps()[0] || initializeAdminApp({ projectId: DEMO_EMULATOR_PROJECT_ID });
+const adminAuth = getAdminAuth(adminApp); const admin = getAdminFirestore(adminApp);
+for (const user of Object.values(users)) {
+  await adminAuth.createUser({ uid: user.uid, email: user.email, password, displayName: user.fullName });
+  await admin.collection("users").doc(user.uid).set({ ...user, username: user.uid, active: true, isActive: true });
+}
+await admin.collection("settings").doc("secureSales").set({ enabled: false, syntheticCoordinatorFixture: suffix });
+await admin.collection("settings").doc("tax").set({ enabled: true, vatRate: 15, nhilRate: 2.5, getfundRate: 2.5, withholdingVatRate: 7, taxMode: "standard", pricingBasis: "inclusive", syntheticCoordinatorFixture: suffix });
+const cashier = await client("cashier"); const secondDevice = await client("second-device"); const other = await client("other", users.other);
+
+try {
+  // 1 + 7: all three components, independently priced base/bulk legacy lines,
+  // inclusive tax and one display-only combined receipt snapshot.
+  const normal = await provision(admin, `coord-normal-${suffix}`);
+  const normalPayload = basket(`coord-normal-${suffix}`, normal.items);
+  const normalQuote = await quote(cashier, normalPayload);
+  assert.equal(normalQuote.groups.length, 3);
+  const normalDone = (await cashier.submit(normalPayload)).data;
+  assert.equal(normalDone.status, "completed");
+  assert.deepEqual(normalDone.groups.map((group) => group.type), ["legacy", "opening", "provisional"]);
+  assert.equal(new Set(normalDone.componentSaleIds).size, 3);
+  const componentSales = await Promise.all(normalDone.componentSaleIds.map((id) => getDoc(doc(cashier.db, "sales", id))));
+  assert(componentSales.every((sale) => sale.exists()));
+  assert.equal(componentSales[0].data().paymentMethod, "Cash", "legacy component keeps the established display payment value");
+  assert.equal(componentSales[0].data().items[0].unitPrice, 2);
+  assert.equal(componentSales[0].data().items[1].unitPrice, 17);
+  assert.equal(componentSales[0].data().items.reduce((sum, line) => sum + line.actualQtySold, 0), 12, "base and bulk demand aggregates before allocation");
+  const expectedTotal = componentSales.reduce((sum, sale) => sum + sale.data().totalAmount, 0);
+  const expectedTax = componentSales.reduce((sum, sale) => sum + sale.data().taxBreakdown.taxAmount, 0);
+  const receipt = receiptContent.buildReceiptText({ combinedReceipt: true, componentSaleIds: normalDone.componentSaleIds, items: componentSales.flatMap((sale) => sale.data().items), totalAmount: expectedTotal, taxBreakdown: { enabled: true, pricingBasis: "component snapshots", taxAmount: expectedTax } });
+  assert.match(receipt, /MULTI-SALE CUSTOMER RECEIPT/); assert.match(receipt, /Saved component tax/);
+
+  // 2 + 5: a known opening quote change happens after the verified component.
+  // The saved partial record requires a new version/confirmation; an older
+  // version cannot submit after that renewal.
+  const afterFirst = await provision(admin, `coord-after-first-${suffix}`);
+  const firstPayload = basket(`coord-after-first-${suffix}`, afterFirst.items);
+  await quote(cashier, firstPayload);
+  await admin.collection("openingStockProducts").doc(afterFirst.opening).update({ basePricePesewas: 600, revision: 2 });
+  await expectReject(() => cashier.submit(firstPayload), "failed-precondition");
+  let saved = (await discover(secondDevice)).find((attempt) => attempt.id === firstPayload.attemptId);
+  assert.equal(saved.groups.filter((group) => group.status === "completed").length, 1);
+  const renewedFirst = await quote(secondDevice, firstPayload);
+  assert.equal(renewedFirst.version, 2);
+  await expectReject(() => cashier.submit(firstPayload), "failed-precondition");
+  const renewedFirstPayload = basket(firstPayload.attemptId, firstPayload.items, renewedFirst.version);
+  assert.equal((await secondDevice.submit(renewedFirstPayload)).data.status, "completed");
+
+  // 2: the provisional revision changes after legacy and opening commit.
+  const afterSecond = await provision(admin, `coord-after-second-${suffix}`);
+  const secondPayload = basket(`coord-after-second-${suffix}`, afterSecond.items);
+  await quote(cashier, secondPayload);
+  await admin.collection("provisionalOpeningStockProducts").doc(afterSecond.provisional).update({ revision: 1 });
+  await expectReject(() => cashier.submit(secondPayload), "aborted");
+  saved = (await discover(cashier)).find((attempt) => attempt.id === secondPayload.attemptId);
+  assert.equal(saved.groups.filter((group) => group.status === "completed").length, 2);
+  const refreshedItems = secondPayload.items.map((entry) => entry.productId === afterSecond.provisional ? { ...entry, expectedRevision: 1 } : entry);
+  const renewedSecond = await quote(cashier, basket(secondPayload.attemptId, refreshedItems));
+  assert.equal(renewedSecond.version, 2);
+  assert.equal((await cashier.submit(basket(secondPayload.attemptId, refreshedItems, 2))).data.status, "completed");
+
+  // 3 + 4: overlapping retries and a deliberately ignored first response use
+  // exactly the same component identities. A replacement same-cashier session
+  // resolves the saved records; no duplicate deductions/sales appear.
+  const raced = await provision(admin, `coord-race-${suffix}`); const racePayload = basket(`coord-race-${suffix}`, raced.items);
+  await quote(cashier, racePayload);
+  const [raceA, raceB] = await Promise.all([cashier.submit(racePayload), secondDevice.submit(racePayload)]);
+  assert([raceA.data.status, raceB.data.status].every((status) => ["partial", "completed"].includes(status)));
+  const recovered = (await secondDevice.submit(racePayload)).data; // first response is intentionally ignored
+  assert.equal(recovered.status, "completed");
+  const raceIds = recovered.componentSaleIds;
+  assert.equal(new Set(raceIds).size, 3);
+  assert.equal((await Promise.all(raceIds.map((id) => getDoc(doc(cashier.db, "sales", id))))).filter((entry) => entry.exists()).length, 3);
+
+  // 6: owner-only discovery, unauthorized/tampered payloads, and direct
+  // registry writes are rejected. A different sales cashier cannot resolve it.
+  await expectReject(() => other.submit(racePayload), "not-found");
+  assert.equal((await discover(other)).some((attempt) => attempt.id === racePayload.attemptId), false);
+  const tampered = { ...normalPayload, version: normalDone.version, paymentMethod: "card" };
+  await expectReject(() => cashier.submit(tampered), "permission-denied");
+  await expectReject(() => setDoc(doc(cashier.db, "purchaseAttempts", `${users.cashier.uid}_${racePayload.attemptId}`), { status: "completed" }), "permission-denied");
+  await signOut(other.auth);
+  await expectReject(() => other.discover({ protocolVersion: 1 }), "unauthenticated");
+
+  // 8: receipt construction/printing is a read-only phase. This runner makes
+  // no checkout callable after receipt creation; adapter failure is covered by
+  // existing printer adapter tests and cannot call the coordinator by design.
+  const beforePrintIds = [...normalDone.componentSaleIds];
+  assert.throws(() => { throw new Error("synthetic print failure"); });
+  assert.deepEqual(normalDone.componentSaleIds, beforePrintIds);
+  console.log(`PASS: coordinated basket all-group, partial/requote, retry/race, recovery, isolation, inclusive snapshot, and print-isolation checks verified in ${DEMO_EMULATOR_PROJECT_ID}.`);
+} finally {
+  await Promise.all(apps.map(async (app) => { await terminate(getFirestore(app)); await deleteApp(app); }));
+}

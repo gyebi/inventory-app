@@ -84,7 +84,11 @@ function getCashierName(sale = {}) {
 
 function createReceiptContent(sale = {}) {
   const items = Array.isArray(sale.items) ? sale.items.slice(0, 100) : [];
-  const receiptId = sale.receiptId
+  const combinedReceipt = sale.combinedReceipt === true;
+  const componentReferences = Array.isArray(sale.componentSaleIds) ? sale.componentSaleIds.map(formatReceiptReference) : [];
+  const receiptId = combinedReceipt
+    ? (componentReferences.join(", ") || "N/A")
+    : sale.receiptId
     ? formatReceiptReference(sale.receiptId)
     : formatReceiptReference(sale);
 
@@ -102,6 +106,8 @@ function createReceiptContent(sale = {}) {
     })),
     tax: getTaxBreakdown(sale),
     totalAmount: amount(sale.totalAmount),
+    combinedReceipt,
+    componentReferences,
   };
 }
 
@@ -164,12 +170,13 @@ function buildReceiptText(source = {}, { paperWidthMm = 58 } = {}) {
     center(receipt.business.address, lineWidth),
     center(`Tel: ${receipt.business.phone}`, lineWidth),
     center(receipt.business.email, lineWidth),
-    center("SALES RECEIPT", lineWidth),
+    center(receipt.combinedReceipt ? "MULTI-SALE CUSTOMER RECEIPT" : "SALES RECEIPT", lineWidth),
     "-".repeat(lineWidth),
     "Receipt:",
     ...wrapText(receipt.receiptId, lineWidth),
     leftRight("Date:", receipt.date, lineWidth),
     leftRight("Cashier:", receipt.cashier, lineWidth),
+    ...(receipt.combinedReceipt ? ["Components:", ...receipt.componentReferences.flatMap((reference) => wrapText(reference, lineWidth)), "Amounts below are summed from saved component snapshots."] : []),
     "-".repeat(lineWidth),
   ];
 
@@ -184,13 +191,16 @@ function buildReceiptText(source = {}, { paperWidthMm = 58 } = {}) {
 
   lines.push("-".repeat(lineWidth));
 
-  if (receipt.tax.enabled) {
+  if (receipt.tax.enabled && receipt.tax.pricingBasis !== "component snapshots") {
     lines.push(leftRight(receipt.tax.pricingBasis === "inclusive" ? "Net (tax included)" : "Subtotal", formatCurrency(receipt.tax.subtotal), lineWidth));
     lines.push(leftRight(`NHIL ${formatTaxRate(receipt.tax.nhilRate)}`, formatCurrency(receipt.tax.nhilAmount), lineWidth));
     lines.push(leftRight(`GETFund ${formatTaxRate(receipt.tax.getfundRate)}`, formatCurrency(receipt.tax.getfundAmount), lineWidth));
     lines.push(leftRight(`VAT ${formatTaxRate(receipt.tax.vatRate)}`, formatCurrency(receipt.tax.vatAmount), lineWidth));
     lines.push(leftRight("Total Tax", formatCurrency(receipt.tax.taxAmount), lineWidth));
     if (receipt.tax.pricingBasis === "inclusive") lines.push(center("TAXES INCLUDED IN TOTAL", lineWidth));
+  }
+  if (receipt.combinedReceipt && receipt.tax.enabled) {
+    lines.push(leftRight("Saved component tax", formatCurrency(receipt.tax.taxAmount), lineWidth));
   }
 
   lines.push(
