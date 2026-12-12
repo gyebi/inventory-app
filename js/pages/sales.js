@@ -352,13 +352,15 @@ function renderSales(error = "") {
   const priorFocus = captureSalesFocus();
   ensureStockState();
   const coordinatedAttempt = getSavedCoordinatedBasket();
-  if (!coordinatedAttempt && !coordinatedRecoveryDiscoveryStarted) {
+  const coordinatedRecoveryError = coordinatedAttempt?.recoveryError || "";
+  if ((!coordinatedAttempt || coordinatedRecoveryError) && !coordinatedRecoveryDiscoveryStarted) {
     coordinatedRecoveryDiscoveryStarted = true;
     void discoverCoordinatedBaskets().then((attempts) => {
       if (attempts.length && app.getCurrentPage?.() === "sales") renderSales("A saved coordinated purchase was recovered for this cashier.");
     }).catch(() => {});
   }
-  const unresolvedCheckout = getUnresolvedSecureCheckout() || getUnresolvedOpeningStockCheckout() || getUnresolvedProvisionalOpeningStockCheckout() || (coordinatedAttempt?.status !== "completed" ? coordinatedAttempt : null);
+  const unresolvedCoordinatedAttempt = coordinatedAttempt && coordinatedAttempt.status !== "completed" ? coordinatedAttempt : null;
+  const unresolvedCheckout = getUnresolvedSecureCheckout() || getUnresolvedOpeningStockCheckout() || getUnresolvedProvisionalOpeningStockCheckout() || unresolvedCoordinatedAttempt;
 
   // An uncertain callable response can still have committed. Restore its exact
   // persisted request after a refresh so the cashier can only retry that key.
@@ -441,6 +443,7 @@ function renderSales(error = "") {
     </div>
 
     ${error ? `<div class="message error">${error}</div>` : ""}
+    ${coordinatedRecoveryError ? `<div class="message error">${escapeHtml(coordinatedRecoveryError)}</div>` : ""}
     <div class="sr-only" aria-live="polite">${escapeHtml(salesNotice)}</div>
     ${unresolvedCheckout ? `<div class="message error">A server checkout is awaiting confirmation. Its cart cannot be changed. Use “Review & complete sale” to retry the same server request.</div>` : ""}
 
