@@ -11,6 +11,8 @@ const { createSecureReceivingService } = require("./services/secureReceivingServ
 const { createLegacyStocktakingService } = require("./services/legacyStocktakingService");
 const { createOpeningStockService } = require("./services/openingStockService");
 const { createPriceChangeService } = require("./services/priceChangeService");
+const { createCoordinatedLegacySaleService } = require("./services/coordinatedLegacySaleService");
+const { createBasketCoordinatorService } = require("./services/basketCoordinatorService");
 
 initializeApp();
 
@@ -24,6 +26,11 @@ const secureReceivingService = createSecureReceivingService({ db, FieldValue, Ht
 const legacyStocktakingService = createLegacyStocktakingService({ db, FieldValue, HttpsError });
 const openingStockService = createOpeningStockService({ db, FieldValue, HttpsError });
 const priceChangeService = createPriceChangeService({ db, FieldValue, HttpsError });
+const coordinatedLegacySaleService = createCoordinatedLegacySaleService({ db, FieldValue, HttpsError });
+const basketCoordinatorService = createBasketCoordinatorService({
+  db, FieldValue, HttpsError, legacyService: coordinatedLegacySaleService,
+  openingStockService
+});
 
 function normalizeEmail(value) {
   return String(value || "").trim().toLowerCase();
@@ -455,6 +462,20 @@ exports.quoteProvisionalOpeningStockSale = onCall(
 exports.submitProvisionalOpeningStockSale = onCall(
   { cors: ALLOWED_ORIGINS },
   async (request) => openingStockService.submitProvisionalSale(request)
+);
+// Coordinator documents are server-owned.  These narrowly scoped callables
+// are the only way a cashier can create, resume, or discover their own attempt.
+exports.quoteCoordinatedBasket = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => basketCoordinatorService.quoteCoordinatedBasket(request)
+);
+exports.submitCoordinatedBasket = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => basketCoordinatorService.submitCoordinatedBasket(request)
+);
+exports.getCoordinatedBasketAttempts = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => basketCoordinatorService.getCoordinatedBasketAttempts(request)
 );
 exports.reviewProvisionalOpeningStockProduct = onCall(
   { cors: ALLOWED_ORIGINS },

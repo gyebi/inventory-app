@@ -184,6 +184,17 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Coordinated-basket recovery is callable-only. Browser success reports
+    // never become authoritative state and cashiers cannot inspect another
+    // cashier's attempts.
+    match /purchaseAttempts/{attemptId} {
+      allow read, write: if false;
+    }
+
+    match /legacySaleRequests/{requestId} {
+      allow read, write: if false;
+    }
+
     match /stocktakeSessions/{sessionId} {
       allow read: if hasUserProfile();
       allow write: if false;
