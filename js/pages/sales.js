@@ -4,7 +4,8 @@ import { createSale, getCheckoutConfirmation } from "../services/salesService.js
 import { getUnresolvedSecureCheckout } from "../services/secureCheckoutService.js";
 import { getUnresolvedOpeningStockCheckout } from "../services/openingStockCheckoutService.js";
 import { checkProvisionalOpeningStockEligibility, getUnresolvedProvisionalOpeningStockCheckout } from "../services/provisionalOpeningStockCheckoutService.js";
-import { buildCombinedReceipt, clearSavedCoordinatedBasket, discoverCoordinatedBaskets, getSavedCoordinatedBasket, quoteCoordinatedBasket, submitCoordinatedBasket } from "../services/basketCoordinatorService.js";
+import { buildCombinedReceipt, clearSavedCoordinatedBasket, discoverCoordinatedBaskets, getSavedCoordinatedBasket, quoteBasketCheckout, quoteCoordinatedBasket, submitCoordinatedBasket } from "../services/basketCoordinatorService.js";
+import { getUnresolvedLegacyCheckout, submitLegacyCheckout } from "../services/legacyCheckoutService.js";
 import { logAppError, toUserMessage } from "../utils/errorUtils.js";
 import { hasPermission } from "../services/authService.js";
 import { fetchPrinterBridgeStatus } from "../services/printerBridgeService.js";
@@ -360,7 +361,7 @@ function renderSales(error = "") {
     }).catch(() => {});
   }
   const unresolvedCoordinatedAttempt = coordinatedAttempt && coordinatedAttempt.status !== "completed" ? coordinatedAttempt : null;
-  const unresolvedCheckout = getUnresolvedSecureCheckout() || getUnresolvedOpeningStockCheckout() || getUnresolvedProvisionalOpeningStockCheckout() || unresolvedCoordinatedAttempt;
+  const unresolvedCheckout = getUnresolvedSecureCheckout() || getUnresolvedOpeningStockCheckout() || getUnresolvedProvisionalOpeningStockCheckout() || getUnresolvedLegacyCheckout() || unresolvedCoordinatedAttempt;
 
   // An uncertain callable response can still have committed. Restore its exact
   // persisted request after a refresh so the cashier can only retry that key.
@@ -514,7 +515,7 @@ function renderSales(error = "") {
 
 function basketIsLocked() {
   const coordinatedAttempt = getSavedCoordinatedBasket();
-  return Boolean(getUnresolvedSecureCheckout() || getUnresolvedOpeningStockCheckout() || getUnresolvedProvisionalOpeningStockCheckout() ||
+  return Boolean(getUnresolvedSecureCheckout() || getUnresolvedOpeningStockCheckout() || getUnresolvedProvisionalOpeningStockCheckout() || getUnresolvedLegacyCheckout() ||
     (coordinatedAttempt && coordinatedAttempt.status !== "completed"));
 }
 
@@ -713,11 +714,6 @@ function setSalePaymentMethod(method) {
   renderSales();
 }
 
-function coordinatedLegacyBasket() {
-  const categories = new Set(saleCart.map((item) => item.provisionalOpeningStock ? "provisional" : openingStockSetup(item.productId) ? "opening" : "legacy"));
-  return categories.size > 1;
-}
-
 async function confirmSale() {
   if (saleCart.length === 0) {
     renderSales("Add at least one product before completing the sale.");
@@ -727,14 +723,25 @@ async function confirmSale() {
   try {
     saleSubmissionInFlight = true;
     setSaleProcessing(true);
-    const coordinated = coordinatedLegacyBasket();
-    const confirmation = /** @type {any} */ (coordinated
-      ? { coordinatedBasket: true, ...(await quoteCoordinatedBasket(saleCart, selectedSalePaymentMethod)).response }
-      : await getCheckoutConfirmation(saleCart, selectedSalePaymentMethod));
-    pendingCheckoutQuote = confirmation.secure || confirmation.openingStock || confirmation.provisionalOpeningStock || confirmation.coordinatedBasket ? confirmation : null;
+    // Do not infer the route from the cart or listeners. This read-only server
+    // preflight is the authority for approval, count and provisional status.
+    const routing = await quoteBasketCheckout(saleCart, selectedSalePaymentMethod);
+    const coordinatorResult = routing.route === "coordinated" ? await quoteCoordinatedBasket(saleCart, selectedSalePaymentMethod) : null;
+    const resolvedRoute = coordinatorResult?.response?.route || routing.route;
+    const resolvedQuote = coordinatorResult?.response?.quote || routing.quote;
+    const confirmation = /** @type {any} */ (resolvedRoute === "coordinated"
+      ? { coordinatedBasket: true, ...coordinatorResult.response }
+      : resolvedRoute === "legacy"
+        ? { legacy: true, ...resolvedQuote }
+        : resolvedRoute === "opening"
+          ? { secure: false, openingStock: true, ...resolvedQuote }
+          : resolvedRoute === "provisional"
+            ? { secure: false, openingStock: false, provisionalOpeningStock: true, ...resolvedQuote }
+            : await getCheckoutConfirmation(saleCart, selectedSalePaymentMethod));
+    pendingCheckoutQuote = confirmation.secure || confirmation.legacy || confirmation.openingStock || confirmation.provisionalOpeningStock || confirmation.coordinatedBasket ? confirmation : null;
     const tax = confirmation.sale?.taxBreakdown;
     const combinedTotal = confirmation.coordinatedBasket ? Number(confirmation.completedAmount || 0) + Number(confirmation.remainingAmount || 0) : null;
-    const authoritativeTotals = (confirmation.secure || confirmation.openingStock || confirmation.provisionalOpeningStock) ? `
+    const authoritativeTotals = (confirmation.secure || confirmation.legacy || confirmation.openingStock || confirmation.provisionalOpeningStock) ? `
       <div class="sale-confirmation-totals">
         <span>${tax.pricingBasis === "inclusive" ? "Net (tax included)" : "Subtotal"} <b>${app.formatReceiptCurrency(confirmation.sale.subtotalAmount)}</b></span>
         <span>NHIL (${Number(tax.nhilRate || 0).toFixed(1)}%) <b>${app.formatReceiptCurrency(tax.nhilAmount)}</b></span>
@@ -766,6 +773,7 @@ async function confirmSale() {
 
 async function recordSale() {
   ensureStockState();
+  let refreshConfirmation = false;
 
   if (saleCart.length === 0) {
     renderSales("Add at least one product before completing the sale.");
@@ -797,7 +805,9 @@ async function recordSale() {
       else renderReceiptPage(combined);
       return;
     }
-    const sale = await createSale(saleCart, selectedSalePaymentMethod, pendingCheckoutQuote?.quoteFingerprint || "", pendingCheckoutQuote?.openingStock === true, pendingCheckoutQuote?.provisionalOpeningStock === true);
+    const sale = pendingCheckoutQuote?.legacy
+      ? await submitLegacyCheckout({ cartItems: saleCart, paymentMethod: selectedSalePaymentMethod, expectedQuoteFingerprint: pendingCheckoutQuote.quoteFingerprint })
+      : await createSale(saleCart, selectedSalePaymentMethod, pendingCheckoutQuote?.quoteFingerprint || "", pendingCheckoutQuote?.openingStock === true, pendingCheckoutQuote?.provisionalOpeningStock === true);
 
     if (!state.sales.some((entry) => entry.id === sale.id)) state.sales.push(sale);
     app.saveState();
@@ -818,12 +828,21 @@ async function recordSale() {
     }
 
   } catch (error) {
-    if (/Prices or taxes changed before this sale was submitted/i.test(toUserMessage(error))) pendingCheckoutQuote = null;
+    const message = toUserMessage(error, "Unable to complete the sale. Check stock availability and try again.");
+    // These are known non-commits. Re-run the read-only authoritative quote and
+    // show a new confirmation; unknown/partial outcomes remain on their saved
+    // attempt and can never take this path.
+    refreshConfirmation = /Prices, taxes, stock, or eligibility changed before this sale was submitted|Prices or taxes changed before this sale was submitted|Selling details changed\. Review the refreshed checkout/i.test(message);
+    if (refreshConfirmation) pendingCheckoutQuote = null;
     setSaleProcessing(false);
     logAppError("Sale completion failed", error);
-    renderSales(toUserMessage(error, "Unable to complete the sale. Check stock availability and try again."));
+    if (!refreshConfirmation) renderSales(message);
   } finally {
     saleSubmissionInFlight = false;
+    if (refreshConfirmation) {
+      app.closeModal();
+      await confirmSale();
+    }
   }
 }
 

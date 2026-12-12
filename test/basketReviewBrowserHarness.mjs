@@ -57,8 +57,23 @@ window.__jyaanoBrowserTestEligibility = (productId) => productId === "ceres-big"
   ? { eligible: true, contractVersion: 2, expectedRevision: 0, details, detailsByUnit: { base: details } }
   : { eligible: false };
 window.__jyaanoBrowserTestCoordinator = {
+  async classify(request) {
+    const groupFor = (line) => {
+      if (scenario === "stale-homogeneous") return "legacy";
+      return line.details ? "provisional" : line.productId === "five-star" ? "opening" : "legacy";
+    };
+    const types = [...new Set(request.items.map(groupFor))];
+    if (types.length > 1) return { capability: "coordinated-basket-receipt/v1", protocolVersion: 1, route: "coordinated" };
+    const type = types[0];
+    const quote = { quoteFingerprint: `browser-${type}-quote`, sale: { subtotalAmount: type === "legacy" ? 8 : 12, totalAmount: type === "legacy" ? 8 : 12, taxBreakdown: { pricingBasis: "inclusive", nhilRate: 2.5, getfundRate: 2.5, vatRate: 15, nhilAmount: 0.17, getfundAmount: 0.17, vatAmount: 1 } } };
+    return { capability: "coordinated-basket-receipt/v1", protocolVersion: 1, route: type, quote };
+  },
   async quote(request) {
     calls.coordinator.push(request);
+    if (scenario === "classification-race") return {
+      capability: "coordinated-basket-receipt/v1", protocolVersion: 1, route: "legacy",
+      quote: { quoteFingerprint: "browser-race-legacy-quote", sale: { subtotalAmount: 8, totalAmount: 8, taxBreakdown: { pricingBasis: "inclusive", nhilRate: 2.5, getfundRate: 2.5, vatRate: 15, nhilAmount: 0.17, getfundAmount: 0.17, vatAmount: 1 } } }
+    };
     const groupFor = (line) => line.details ? "provisional" : line.productId === "five-star" ? "opening" : "legacy";
     const types = [...new Set(request.items.map(groupFor))];
     return {
@@ -132,7 +147,25 @@ async function run() {
     await addProvisional();
     click("#completeSaleButton");
     await waitFor(() => document.querySelector("#modal")?.textContent.includes("Final payable total"), "Homogeneous provisional basket did not use the normal confirmation.");
-    assert(calls.normal.length === 1 && calls.coordinator.length === 0, "Homogeneous provisional basket incorrectly entered the coordinator.");
+    assert(calls.normal.length === 0 && calls.coordinator.length === 0, "Homogeneous provisional basket did not use the authoritative ordinary quote.");
+    assert(state.sales.length === 0, "Review alone created a sale.");
+    return;
+  }
+  if (scenario === "stale-homogeneous") {
+    addBase("bel-breeze", "1");
+    addBase("five-star", "3");
+    click("#completeSaleButton");
+    await waitFor(() => document.querySelector("#modal")?.textContent.includes("Final payable total"), "Stale mixed metadata did not reconcile to ordinary checkout.");
+    assert(calls.coordinator.length === 0, "A server-homogeneous basket entered the coordinator.");
+    assert(document.querySelector("#modal")?.textContent.includes("GH₵8.00"), "Authoritative ordinary quote did not preserve the GHS 8 inclusive total.");
+    assert(state.sales.length === 0, "Review alone created a sale.");
+    return;
+  }
+  if (scenario === "classification-race") {
+    await addMixedBasket();
+    click("#completeSaleButton");
+    await waitFor(() => document.querySelector("#modal")?.textContent.includes("Final payable total"), "A server route change during preflight did not reach ordinary checkout.");
+    assert(calls.coordinator.length === 1, "The authoritative second preflight was not consulted.");
     assert(state.sales.length === 0, "Review alone created a sale.");
     return;
   }

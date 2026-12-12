@@ -18,13 +18,13 @@ function createBasketCoordinatorService({ db, FieldValue, HttpsError, legacyServ
   const requireAuth = (request) => { const uid = request.auth?.uid; if (!uid) fail("unauthenticated", "Sign in before using the coordinated basket."); return uid; };
   const attemptId = (value) => { if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$/.test(value)) fail("invalid-argument", "A stable coordinated basket ID is required."); return value; };
   const payment = (value) => { if (!["cash", "mobile_money", "card"].includes(value)) fail("invalid-argument", "Choose a supported payment method."); return value; };
-  const clientInput = (data, { requireAttempt = false, requireVersion = false } = {}) => {
+  const clientInput = (data, { requireAttempt = false, requireVersion = false, minimumItems = 2 } = {}) => {
     const permitted = new Set(["protocolVersion", "attemptId", "version", "items", "paymentMethod"]);
     if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).some((key) => !permitted.has(key))) fail("invalid-argument", "Invalid coordinated basket request.");
     if (data.protocolVersion !== PROTOCOL_VERSION) fail("failed-precondition", "This POS needs a refresh before coordinated checkout can continue.");
     if (requireAttempt) attemptId(data.attemptId);
     if (requireVersion && (!Number.isSafeInteger(data.version) || data.version < 1)) fail("invalid-argument", "A coordinated basket version is required.");
-    if (!Array.isArray(data.items) || data.items.length < 2 || data.items.length > 60) fail("invalid-argument", "A coordinated basket must contain 2 to 60 lines.");
+    if (!Array.isArray(data.items) || data.items.length < minimumItems || data.items.length > 60) fail("invalid-argument", minimumItems === 1 ? "A basket must contain 1 to 60 lines." : "A coordinated basket must contain 2 to 60 lines.");
     const seen = new Set();
     const items = data.items.map((raw, index) => {
       if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).some((key) => !["productId", "quantity", "unit", "details", "expectedRevision"].includes(key))) fail("invalid-argument", "Invalid coordinated basket line.");
@@ -40,17 +40,23 @@ function createBasketCoordinatorService({ db, FieldValue, HttpsError, legacyServ
     const profile = await db.collection("users").doc(uid).get(); const value = profile.exists ? profile.data() : null;
     if (!value || !["admin", "sales"].includes(value.role) || value.active === false || value.isActive === false) fail("permission-denied", "This staff account cannot create sales.");
   }
-  async function classify(uid, items) {
+  async function classify(uid, items, { allowSecureRoute = false } = {}) {
     await activeSeller(uid);
     const mode = await db.collection("settings").doc("secureSales").get();
-    if (mode.exists && mode.data()?.enabled === true) fail("failed-precondition", "Secure inventory mode does not support legacy coordinated baskets. Refresh and use secure checkout; no fallback was submitted.");
+    if (mode.exists && mode.data()?.enabled === true) {
+      if (allowSecureRoute) return null;
+      fail("failed-precondition", "Secure inventory mode does not support legacy coordinated baskets. Refresh and use secure checkout; no fallback was submitted.");
+    }
     const groups = { legacy: [], opening: [], provisional: [] };
     for (const line of items) {
       const [product, opening, provisional] = await Promise.all([db.collection("products").doc(line.productId).get(), db.collection("openingStockProducts").doc(line.productId).get(), db.collection("provisionalOpeningStockProducts").doc(line.productId).get()]);
-      if (!product.exists) fail("not-found", `Product ${line.productId} was not found.`);
+      if (!product.exists) fail("not-found", "A product in this basket is no longer available. Refresh inventory and review the basket again.");
       if (Number(product.data()?.inventorySchemaVersion) === 2) fail("failed-precondition", "Authoritative v2 products remain restricted to secure checkout.");
-      if (provisional.exists && provisional.data()?.status === "needs_review") groups.provisional.push(line);
-      else if (opening.exists && opening.data()?.status === "unverified") groups.opening.push(line);
+      const provisionalPending = provisional.exists && provisional.data()?.status === "needs_review";
+      const openingUncounted = opening.exists && opening.data()?.status === "unverified";
+      if (provisionalPending && openingUncounted) fail("failed-precondition", "A product in this basket has incomplete checkout setup. Refresh inventory and ask a manager to review it before continuing.");
+      if (provisionalPending) groups.provisional.push(line);
+      else if (openingUncounted) groups.opening.push(line);
       else groups.legacy.push(line);
     }
     return GROUP_ORDER.filter((type) => groups[type].length).map((type) => ({ type, items: groups[type] }));
@@ -114,12 +120,33 @@ function createBasketCoordinatorService({ db, FieldValue, HttpsError, legacyServ
       return publicAttempt(record);
     }
     const groups = await classify(uid, parsed.items);
-    if (groups.length < 2) fail("failed-precondition", "This basket is homogeneous; use the normal checkout flow.");
+    // Classification may change between the browser's routing preflight and
+    // this call.  Before an attempt exists, return the newly authoritative
+    // ordinary quote rather than creating a coordinator or asking the browser
+    // to retry a generic 400. Existing attempts remain fenced above.
+    if (groups.length < 2) {
+      const group = groups[0];
+      return { capability: CAPABILITY, protocolVersion: PROTOCOL_VERSION, route: group.type, quote: await quoteOne(request, group, parsed.paymentMethod) };
+    }
     const quoted = [];
     for (const group of groups) quoted.push({ ...group, quote: await quoteOne(request, group, parsed.paymentMethod) }); // preflight every group before creating/submitting any
     const created = { schemaVersion: 1, protocolVersion: PROTOCOL_VERSION, capability: CAPABILITY, id: parsed.attemptId, uid, basketFingerprint: basketFingerprint(parsed), paymentMethod: parsed.paymentMethod, status: "ready", version: 1, groups: quoted.map((group, index) => ({ type: group.type, items: group.items, quote: group.quote, quoteFingerprint: group.quote.quoteFingerprint, stableSaleKey: `basket-${parsed.attemptId}-v1-${index}-${group.type}`, intentFingerprint: hash(JSON.stringify({ type: group.type, paymentMethod: parsed.paymentMethod, items: group.items, quoteFingerprint: group.quote.quoteFingerprint })), status: "pending", saleId: null })), history: [{ version: 1, quotedAt: new Date().toISOString(), groupQuoteFingerprints: quoted.map((group) => group.quote.quoteFingerprint) }], createdAt: new Date().toISOString(), serverCreatedAt: FieldValue.serverTimestamp() };
     await db.runTransaction(async (transaction) => { const current = await transaction.get(ref); if (current.exists) return; transaction.set(ref, created); });
     const saved = await ref.get(); return publicAttempt(saved.data());
+  }
+  // This is a read-only routing preflight.  The browser must not infer a
+  // route from listener state: approval/count changes can make that state
+  // stale between adding an item and reviewing the basket.
+  async function quoteBasketCheckout(request) {
+    const uid = requireAuth(request);
+    const parsed = clientInput(request.data, { minimumItems: 1 });
+    const groups = await classify(uid, parsed.items, { allowSecureRoute: true });
+    if (groups === null) return { capability: CAPABILITY, protocolVersion: PROTOCOL_VERSION, route: "secure" };
+    if (groups.length > 1) return { capability: CAPABILITY, protocolVersion: PROTOCOL_VERSION, route: "coordinated", groups: groups.map((group) => ({ type: group.type, itemCount: group.items.length })) };
+    const group = groups[0];
+    // Quote the selected ordinary path here, from the same authoritative
+    // classification.  Nothing is persisted or deducted during review.
+    return { capability: CAPABILITY, protocolVersion: PROTOCOL_VERSION, route: group.type, quote: await quoteOne(request, group, parsed.paymentMethod) };
   }
   async function loadOwned(request) { const uid = requireAuth(request); const parsed = clientInput(request.data, { requireAttempt: true, requireVersion: true }); const ref = db.collection("purchaseAttempts").doc(`${uid}_${parsed.attemptId}`); const doc = await ref.get(); if (!doc.exists) fail("not-found", "This saved purchase attempt was not found. Its in-flight outcome is still unknown; do not create a replacement attempt."); const record = doc.data() || {}; if (record.uid !== uid) fail("permission-denied", "This purchase attempt belongs to another cashier."); if (record.version !== parsed.version) fail("failed-precondition", "This purchase changed in another tab. Refresh the saved attempt before continuing."); if (record.basketFingerprint !== basketFingerprint(parsed)) fail("permission-denied", "The saved purchase payload was changed. Reload the owner-scoped attempt before continuing."); return { uid, parsed, ref, record }; }
   async function resolveSavedComponents(uid, ref, record) {
@@ -171,6 +198,6 @@ function createBasketCoordinatorService({ db, FieldValue, HttpsError, legacyServ
   async function getCoordinatedBasketAttempts(request) {
     const uid = requireAuth(request); await activeSeller(uid); const result = await db.collection("purchaseAttempts").where("uid", "==", uid).where("status", "in", ["ready", "partial", "uncertain"]).limit(20).get(); return { capability: CAPABILITY, protocolVersion: PROTOCOL_VERSION, attempts: result.docs.map((doc) => publicAttempt(doc.data())) };
   }
-  return { quoteCoordinatedBasket, submitCoordinatedBasket, getCoordinatedBasketAttempts };
+  return { quoteBasketCheckout, quoteCoordinatedBasket, submitCoordinatedBasket, getCoordinatedBasketAttempts };
 }
 module.exports = { PROTOCOL_VERSION, CAPABILITY, createBasketCoordinatorService };
