@@ -35,7 +35,7 @@ async function client(label, user = users.cashier) {
   connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
   connectFirestoreEmulator(db, "127.0.0.1", 8080); connectFunctionsEmulator(functions, "127.0.0.1", 5001);
   await signInWithEmailAndPassword(auth, user.email, password);
-  return { auth, db, quote: httpsCallable(functions, "quoteCoordinatedBasket"), submit: httpsCallable(functions, "submitCoordinatedBasket"), discover: httpsCallable(functions, "getCoordinatedBasketAttempts") };
+  return { auth, db, classify: httpsCallable(functions, "quoteBasketCheckout"), quote: httpsCallable(functions, "quoteCoordinatedBasket"), submit: httpsCallable(functions, "submitCoordinatedBasket"), submitLegacy: httpsCallable(functions, "submitLegacySale"), discover: httpsCallable(functions, "getCoordinatedBasketAttempts") };
 }
 async function provision(admin, prefix) {
   const verified = `${prefix}-verified`; const opening = `${prefix}-opening`; const provisional = `${prefix}-provisional`;
@@ -51,6 +51,7 @@ async function provision(admin, prefix) {
   return { verified, opening, provisional, items: [item(verified, 2, "base"), item(verified, 1, "bulk"), item(opening, 1, "base"), item(provisional, 2, "base", details, 0)] };
 }
 async function quote(cashier, payload) { return (await cashier.quote(payload)).data; }
+async function classify(cashier, items) { return (await cashier.classify({ protocolVersion: 1, paymentMethod: "cash", items })).data; }
 async function discover(cashier) { return (await cashier.discover({ protocolVersion: 1 })).data.attempts; }
 async function expectReject(action, expectedCode) { await assert.rejects(action, (error) => code(error) === expectedCode); }
 
@@ -65,6 +66,48 @@ await admin.collection("settings").doc("tax").set({ enabled: true, vatRate: 15, 
 const cashier = await client("cashier"); const secondDevice = await client("second-device"); const other = await client("other", users.other);
 
 try {
+  // The classifier is read-only and is the authority for browser routing.
+  // It exercises all ordinary categories and each supported mixed pairing
+  // without relying on product names, displayed units, or cached POS flags.
+  const routed = await provision(admin, `coord-route-${suffix}`);
+  assert.equal((await classify(cashier, [routed.items[0]])).route, "legacy");
+  assert.equal((await classify(cashier, [routed.items[2]])).route, "opening");
+  assert.equal((await classify(cashier, [routed.items[3]])).route, "provisional");
+  for (const pair of [[routed.items[0], routed.items[2]], [routed.items[0], routed.items[3]], [routed.items[2], routed.items[3]]]) {
+    assert.equal((await classify(cashier, pair)).route, "coordinated");
+  }
+  // A stale client might still mark this as an opening item after a count or
+  // approval transition. The server now routes it as ordinary verified stock.
+  await admin.collection("openingStockProducts").doc(routed.opening).update({ status: "verified", revision: 2 });
+  await admin.collection("products").doc(routed.opening).update({ sellingPrice: 5, costPrice: 1, quantity: 10 });
+  const reconciled = await classify(cashier, [routed.items[0], routed.items[2]]);
+  assert.equal(reconciled.route, "legacy"); assert.equal(reconciled.quote.sale.totalAmount, 9);
+  await expectReject(() => classify(cashier, [item(`missing-${suffix}`, 1, "base")]), "not-found");
+  await admin.collection("provisionalOpeningStockProducts").doc(routed.opening).set({ productId: routed.opening, status: "needs_review", revision: 0 });
+  await admin.collection("openingStockProducts").doc(routed.opening).update({ status: "unverified" });
+  await expectReject(() => classify(cashier, [routed.items[2]]), "failed-precondition");
+  // If the state changes after an initial mixed-route preflight, the second
+  // authoritative coordinator preflight returns an ordinary quote and creates
+  // no attempt. It never turns an existing partial/uncertain attempt into one.
+  const routingRace = await provision(admin, `coord-route-race-${suffix}`);
+  await admin.collection("openingStockProducts").doc(routingRace.opening).update({ status: "verified", revision: 2 });
+  await admin.collection("products").doc(routingRace.opening).update({ sellingPrice: 5, costPrice: 1, quantity: 10 });
+  const raceAttemptId = `coord-route-race-${suffix}`;
+  const raceResult = await quote(cashier, basket(raceAttemptId, [routingRace.items[0], routingRace.items[2]]));
+  assert.equal(raceResult.route, "legacy");
+  assert.equal((await admin.collection("purchaseAttempts").doc(`${users.cashier.uid}_${raceAttemptId}`).get()).exists, false);
+
+  // Ordinary legacy checkout uses the authoritative quote and a stable
+  // idempotency key; a replay cannot cause a duplicate deduction.
+  const ordinary = await provision(admin, `coord-ordinary-${suffix}`);
+  const ordinaryRouting = await classify(cashier, [ordinary.items[0]]);
+  assert.equal(ordinaryRouting.route, "legacy"); assert.equal(ordinaryRouting.quote.sale.totalAmount, 4);
+  const directPayload = { idempotencyKey: `direct-legacy-${suffix}-0001`, items: [ordinary.items[0]], paymentMethod: "cash", expectedQuoteFingerprint: ordinaryRouting.quote.quoteFingerprint };
+  const directFirst = (await cashier.submitLegacy(directPayload)).data;
+  const directReplay = (await cashier.submitLegacy(directPayload)).data;
+  assert.equal(directFirst.saleId, directReplay.saleId);
+  assert.equal((await getDoc(doc(cashier.db, "products", ordinary.verified))).data().quantity, 78);
+
   // 1 + 7: all three components, independently priced base/bulk legacy lines,
   // inclusive tax and one display-only combined receipt snapshot.
   const normal = await provision(admin, `coord-normal-${suffix}`);
@@ -144,7 +187,7 @@ try {
   const beforePrintIds = [...normalDone.componentSaleIds];
   assert.throws(() => { throw new Error("synthetic print failure"); });
   assert.deepEqual(normalDone.componentSaleIds, beforePrintIds);
-  console.log(`PASS: coordinated basket all-group, partial/requote, retry/race, recovery, isolation, inclusive snapshot, and print-isolation checks verified in ${DEMO_EMULATOR_PROJECT_ID}.`);
+  console.log(`PASS: authoritative routing (ordinary, all mixed pairs, stale/missing/ambiguous state), direct stable legacy checkout, coordinated all-group, partial/requote, retry/race, recovery, isolation, inclusive snapshot, and print-isolation checks verified in ${DEMO_EMULATOR_PROJECT_ID}.`);
 } finally {
   await Promise.all(apps.map(async (app) => { await terminate(getFirestore(app)); await deleteApp(app); }));
 }

@@ -28,7 +28,7 @@ try {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   assert(address && typeof address !== "string", "Browser regression server did not bind a local port.");
-  for (const scenario of ["fresh-mixed", "homogeneous-provisional", "unfinished", "completed", "malformed"]) {
+  for (const scenario of ["fresh-mixed", "homogeneous-provisional", "stale-homogeneous", "classification-race", "unfinished", "completed", "malformed"]) {
     const browser = await run(chrome, ["--headless=new", "--no-sandbox", "--disable-gpu", "--virtual-time-budget=15000", "--dump-dom", `http://127.0.0.1:${address.port}/?scenario=${scenario}`], { timeout: 30000 });
     assert.match(browser.stdout, /data-browser-test-status="pass"/, `${scenario}: ${browser.stdout}\n${browser.stderr}`);
     assert.match(browser.stdout, new RegExp(`PASS: basket review browser scenario ${scenario}`), browser.stdout);

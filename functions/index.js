@@ -463,6 +463,16 @@ exports.submitProvisionalOpeningStockSale = onCall(
   { cors: ALLOWED_ORIGINS },
   async (request) => openingStockService.submitProvisionalSale(request)
 );
+// The read-only classifier reconciles cached POS cart metadata with the
+// product/opening/provisional records before any confirmation is shown.
+exports.quoteBasketCheckout = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => basketCoordinatorService.quoteBasketCheckout(request)
+);
+exports.submitLegacySale = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => coordinatedLegacySaleService.submitLegacySale(request)
+);
 // Coordinator documents are server-owned.  These narrowly scoped callables
 // are the only way a cashier can create, resume, or discover their own attempt.
 exports.quoteCoordinatedBasket = onCall(

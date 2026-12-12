@@ -38,6 +38,19 @@ function errorFor(error) {
 
 export function getSavedCoordinatedBasket() { return load(); }
 export function clearSavedCoordinatedBasket() { localStorage.removeItem(STORAGE_KEY); }
+export async function quoteBasketCheckout(cart, paymentMethod) {
+  try {
+    const request = { protocolVersion: COORDINATED_BASKET_PROTOCOL_VERSION, items: wireItems(cart), paymentMethod: PAYMENT[paymentMethod] || String(paymentMethod || "").toLowerCase() };
+    const fixture = browserTestCoordinator();
+    const response = /** @type {any} */ (fixture?.classify
+      ? await fixture.classify(request)
+      : (await httpsCallable(functions, "quoteBasketCheckout")(request)).data);
+    if (response?.capability !== "coordinated-basket-receipt/v1" || response.protocolVersion !== COORDINATED_BASKET_PROTOCOL_VERSION || !["secure", "legacy", "opening", "provisional", "coordinated"].includes(response.route)) {
+      throw new Error("The server could not establish a checkout route. Refresh inventory and review the basket again; no sale was submitted.");
+    }
+    return response;
+  } catch (error) { throw errorFor(error); }
+}
 export async function quoteCoordinatedBasket(cart, paymentMethod) {
   const existing = load();
   if (existing?.recoveryError) throw createAppError(existing.recoveryError, { code: "basket/invalid-saved-attempt", source: ERROR_FLAGS.SOURCE_VALIDATION });
@@ -49,6 +62,9 @@ export async function quoteCoordinatedBasket(cart, paymentMethod) {
       ? await fixture.quote(request)
       : (await httpsCallable(functions, "quoteCoordinatedBasket")(request)).data);
     if (response?.capability !== "coordinated-basket-receipt/v1" || response.protocolVersion !== COORDINATED_BASKET_PROTOCOL_VERSION) throw new Error("The server coordinator version does not match this POS. Refresh before retrying; no sale was submitted.");
+    // A status transition can make a just-preflighted mixed basket ordinary.
+    // This is an explicit server route result, not a generic-error fallback.
+    if (["legacy", "opening", "provisional"].includes(response.route)) return { response };
     return save({ ...attempt, id: response.id, version: response.version, status: response.status, cart: wireItems(cart), paymentMethod: payload(cart, paymentMethod, attempt).paymentMethod, response });
   } catch (error) { throw errorFor(error); }
 }
