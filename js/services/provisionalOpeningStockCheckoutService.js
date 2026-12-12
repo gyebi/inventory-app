@@ -23,6 +23,12 @@ export function getUnresolvedProvisionalOpeningStockCheckout() {
 }
 
 export async function checkProvisionalOpeningStockEligibility(productId) {
+  // The browser regression harness supplies only a local emulator fixture so
+  // it can drive the rendered POS form without a hosted callable. Production
+  // and staging always use the callable, which remains authoritative.
+  if (import.meta.env.MODE === "emulator" && globalThis.__jyaanoBrowserTestEligibility) {
+    return globalThis.__jyaanoBrowserTestEligibility(productId);
+  }
   try { return (await httpsCallable(functions, "checkProvisionalOpeningStockEligibility")({ productId })).data; } catch (error) { throw appError(error); }
 }
 

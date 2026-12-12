@@ -23,7 +23,7 @@ let selectedSalePaymentMethod = "Cash";
 let posPrinterStatus = { checked: false, loading: false, ready: null, message: "" };
 let saleSubmissionInFlight = false;
 let pendingCheckoutQuote = null;
-let provisionalEligibility = { productId: "", loading: false, eligible: false, expectedRevision: 0, details: null };
+let provisionalEligibility = { productId: "", loading: false, eligible: false, expectedRevision: 0, details: null, error: "" };
 let provisionalDraft = {};
 let productSearchOpen = true;
 let salesNotice = "";
@@ -88,14 +88,19 @@ function provisionalCartDetails(productId, saleUnit) {
   return saleCart.find((item) => item.provisionalOpeningStock && item.productId === productId &&
     item.provisionalDetails?.saleUnit === saleUnit)?.provisionalDetails || null;
 }
+function provisionalPreviewText(draft) {
+  const quantity = Number(draft.quantity);
+  if (!Number.isInteger(quantity) || quantity <= 0) return "Enter a whole quantity to preview the represented base units.";
+  if (draft.saleUnit === "base") return `${quantity} ${draft.baseUnit || "base units"} selected for sale.`;
+  const conversion = Number(draft.unitsPerBulk);
+  if (!Number.isInteger(conversion) || conversion <= 0) return "Enter a whole base-units-per-bulk value to preview the represented base units.";
+  return `${quantity} ${draft.bulkUnit || "bulk units"} × ${conversion} ${draft.baseUnit || "base units"} = ${quantity * conversion} ${draft.baseUnit || "base units"}`;
+}
 function updateProvisionalPreview() {
   rememberProvisionalDraft();
   const preview = document.getElementById("provisionalConversionPreview");
   if (!preview) return;
-  const quantity = Number(provisionalDraft.quantity); const conversion = Number(provisionalDraft.unitsPerBulk);
-  preview.textContent = provisionalDraft.saleUnit === "bulk" && Number.isInteger(quantity) && quantity > 0 && Number.isInteger(conversion) && conversion > 0
-    ? `${quantity} ${provisionalDraft.bulkUnit || "bulk units"} × ${conversion} ${provisionalDraft.baseUnit || "base units"} = ${quantity * conversion} ${provisionalDraft.baseUnit || "base units"}`
-    : "Enter a whole quantity to preview the represented base units.";
+  preview.textContent = provisionalPreviewText(provisionalDraft);
 }
 function changeProvisionalSaleUnit() {
   rememberProvisionalDraft();
@@ -112,7 +117,9 @@ function renderProvisionalEntry(product, unresolvedCheckout) {
     if (provisionalEligibility.productId !== product.id && !provisionalEligibility.loading) void loadProvisionalEligibility(product.id);
     return `<p class="field-hint">Checking whether this unconfigured legacy product can be sold provisionally…</p>`;
   }
-  if (!provisionalEligibility.eligible) return `<p class="field-hint">This product needs approved setup or stock review before it can be sold.</p>`;
+  if (!provisionalEligibility.eligible) return provisionalEligibility.error
+    ? `<div class="message error">${escapeHtml(provisionalEligibility.error)}</div>`
+    : `<p class="field-hint">This product needs approved setup or stock review before it can be sold.</p>`;
   const defaults = provisionalEligibility.details || {};
   const byUnit = provisionalEligibility.detailsByUnit || {};
   const chosenUnit = provisionalDraft.saleUnit || byUnit.bulk?.saleUnit || byUnit.base?.saleUnit || defaults.saleUnit || "base";
@@ -120,8 +127,7 @@ function renderProvisionalEntry(product, unresolvedCheckout) {
   const packaging = provisionalCartPackaging(product.id) || byUnit.bulk || byUnit.base || defaults;
   const draft = { baseUnit: packaging.baseUnit || "", saleUnit: chosenUnit, bulkUnit: packaging.bulkUnit || "", unitsPerBulk: packaging.unitsPerBulk || "", unitPrice: selectedDetails.unitPricePesewas ? Number(selectedDetails.unitPricePesewas) / 100 : "", quantity: "", ...provisionalDraft };
   const bulk = draft.saleUnit === "bulk";
-  const conversion = bulk && Number.isInteger(Number(draft.unitsPerBulk)) && Number(draft.unitsPerBulk) > 0 && Number(draft.quantity) > 0
-    ? `${escapeHtml(draft.quantity)} ${escapeHtml(draft.bulkUnit || "bulk units")} × ${escapeHtml(draft.unitsPerBulk)} ${escapeHtml(draft.baseUnit || "base units")} = ${Number(draft.quantity) * Number(draft.unitsPerBulk)} ${escapeHtml(draft.baseUnit || "base units")}` : "Enter a whole quantity to preview the represented base units.";
+  const conversion = escapeHtml(provisionalPreviewText(draft));
   return `<div class="message success"><strong>Complete details to sell</strong><br><small>These details are provisional and await manager review. They do not change approved product setup.</small></div>
     <div class="form-row"><label for="provisionalBaseUnit">Base-unit label</label><input id="provisionalBaseUnit" maxlength="40" value="${escapeHtml(draft.baseUnit)}" oninput="updateProvisionalPreview()"></div>
     <div class="form-row"><label for="provisionalSaleUnit">Selected sale unit</label><select id="provisionalSaleUnit" onchange="changeProvisionalSaleUnit()"><option value="base" ${!bulk ? "selected" : ""}>Base</option><option value="bulk" ${bulk ? "selected" : ""}>Bulk</option></select></div>
@@ -132,18 +138,21 @@ function renderProvisionalEntry(product, unresolvedCheckout) {
 }
 
 async function loadProvisionalEligibility(productId) {
-  provisionalEligibility = { productId, loading: true, eligible: false, expectedRevision: 0, details: null };
+  provisionalEligibility = { productId, loading: true, eligible: false, expectedRevision: 0, details: null, error: "" };
   try {
     const result = /** @type {any} */ (await checkProvisionalOpeningStockEligibility(productId));
-    if (provisionalEligibility.productId === productId) provisionalEligibility = { productId, loading: false, eligible: result?.eligible === true, expectedRevision: Number(result?.expectedRevision || 0), details: result?.details || null, detailsByUnit: result?.detailsByUnit || {}, contractVersion: Number(result?.contractVersion || 1) };
-  } catch {
-    if (provisionalEligibility.productId === productId) provisionalEligibility = { productId, loading: false, eligible: false, expectedRevision: 0, details: null };
+    if (provisionalEligibility.productId === productId) provisionalEligibility = { productId, loading: false, eligible: result?.eligible === true, expectedRevision: Number(result?.expectedRevision || 0), details: result?.details || null, detailsByUnit: result?.detailsByUnit || {}, contractVersion: Number(result?.contractVersion || 1), error: "" };
+  } catch (error) {
+    if (provisionalEligibility.productId === productId) provisionalEligibility = { productId, loading: false, eligible: false, expectedRevision: 0, details: null, error: toUserMessage(error, "Unable to confirm provisional-sale eligibility. Reconnect and try again.") };
   }
   if (app.getCurrentPage?.() === "sales") renderSales();
 }
 
 function addProvisionalSaleCartItem() {
-  if (basketIsLocked()) return;
+  if (basketIsLocked()) {
+    renderSales("This basket is locked while its saved checkout is confirmed. Resume that checkout before changing the cart.");
+    return;
+  }
   rememberProvisionalDraft();
   const product = state.products.find((item) => item.id === selectedProductId);
   if (!product || !provisionalEligibility.eligible) {
@@ -161,9 +170,11 @@ function addProvisionalSaleCartItem() {
   if (!supportsProvisionalSaleDetails(provisionalEligibility.contractVersion || 1, details)) {
     renderSales("This POS version requires the matching provisional-checkout Functions update before a sale with packaging can be added. No cart details were changed."); return;
   }
-  if (saleCart.some((item) => !item.provisionalOpeningStock)) { renderSales("Provisional opening-stock items cannot be mixed with verified or approved-opening-stock items."); return; }
-  const sameUnit = saleCart.find((item) => item.productId === product.id && item.saleUnit === saleUnit);
-  const sameProduct = saleCart.filter((item) => item.productId === product.id);
+  // The coordinator preflights and records mixed legacy groups separately at
+  // checkout. Keep provisional compatibility checks scoped to provisional
+  // lines so an existing verified/opening line is not mistaken for one.
+  const sameUnit = saleCart.find((item) => item.provisionalOpeningStock && item.productId === product.id && item.saleUnit === saleUnit);
+  const sameProduct = saleCart.filter((item) => item.provisionalOpeningStock && item.productId === product.id);
   if (sameProduct.some((item) => item.provisionalExpectedRevision !== provisionalEligibility.expectedRevision || !provisionalPackagingMatches(item.provisionalDetails, details))) {
     renderSales("This product already has different provisional packaging in the cart. Remove the conflicting line and explicitly correct the details before continuing."); return;
   }
@@ -499,7 +510,9 @@ function renderSales(error = "") {
 }
 
 function basketIsLocked() {
-  return Boolean(getUnresolvedSecureCheckout() || getUnresolvedOpeningStockCheckout() || getUnresolvedProvisionalOpeningStockCheckout() || (getSavedCoordinatedBasket()?.status !== "completed"));
+  const coordinatedAttempt = getSavedCoordinatedBasket();
+  return Boolean(getUnresolvedSecureCheckout() || getUnresolvedOpeningStockCheckout() || getUnresolvedProvisionalOpeningStockCheckout() ||
+    (coordinatedAttempt && coordinatedAttempt.status !== "completed"));
 }
 
 async function refreshPosPrinterStatus() {
