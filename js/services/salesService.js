@@ -9,6 +9,10 @@ import { quoteOpeningStockCheckout, submitOpeningStockCheckout } from "./opening
 import { quoteProvisionalOpeningStockCheckout, submitProvisionalOpeningStockCheckout } from "./provisionalOpeningStockCheckoutService.js";
 import { normalizeLegacySalePaymentMethod } from "./legacySalePayment.js";
 
+const browserTestCheckout = () => import.meta.env.MODE === "emulator"
+  ? globalThis.__jyaanoBrowserTestCheckout || null
+  : null;
+
 const createSaleId = () => {
   return `CDV-${Date.now()}-${String(Math.floor(Math.random() * 1000)).padStart(3, "0")}`;
 };
@@ -419,6 +423,11 @@ const createLegacySale = (cartItems = [], paymentMethod = "Cash") => {
 
 // Secure mode never falls back to legacy writes or its asynchronous sync queue.
 export const getCheckoutConfirmation = async (cartItems = [], paymentMethod = "Cash") => {
+  // The rendered POS harness can exercise the normal confirmation branch
+  // without a hosted callable. This branch is compiled only for emulator-mode
+  // browser tests; staging and production always use the real services below.
+  const fixture = browserTestCheckout();
+  if (fixture?.getCheckoutConfirmation) return fixture.getCheckoutConfirmation({ cartItems, paymentMethod });
   if (await isSecureSalesEnabled()) return { secure: true, ...(await quoteSecureCheckout({ cartItems, paymentMethod })) };
   const state = getState();
   const opening = new Map((state.openingStockProducts || [])
