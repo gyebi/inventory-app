@@ -42,12 +42,13 @@ export async function quoteProvisionalOpeningStockCheckout({ cartItems, paymentM
   } catch (error) { throw appError(error); }
 }
 
-export async function submitProvisionalOpeningStockCheckout({ cartItems, paymentMethod, expectedQuoteFingerprint }) {
+export async function submitProvisionalOpeningStockCheckout({ cartItems, paymentMethod, expectedQuoteFingerprint, authorizeEnteredPrices = false }) {
   const actorId = String(getCurrentUser()?.uid || getCurrentUser()?.id || "").trim();
   if (!actorId) throw createAppError("Sign in before completing a sale.", { code: "unauthenticated", source: ERROR_FLAGS.SOURCE_AUTH });
   const payload = { items: cartItems.map((item) => ({ productId: item.productId, quantity: item.quantity,
     details: item.provisionalDetails, expectedRevision: item.provisionalExpectedRevision })), expectedQuoteFingerprint,
-    paymentMethod: ({ Cash: "cash", MoMo: "mobile_money", Card: "card" })[paymentMethod] || String(paymentMethod || "").toLowerCase() };
+    paymentMethod: ({ Cash: "cash", MoMo: "mobile_money", Card: "card" })[paymentMethod] || String(paymentMethod || "").toLowerCase(),
+    ...(authorizeEnteredPrices === true ? { authorizeEnteredPrices: true } : {}) };
   const payloadJson = JSON.stringify(payload);
   let attempt = currentAttempt();
   if (!attempt || attempt.actorId !== actorId || attempt.payloadJson !== payloadJson) attempt = putAttempt({ actorId, payloadJson, idempotencyKey: newKey(), outcome: "pending" });

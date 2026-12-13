@@ -70,7 +70,7 @@ window.__jyaanoBrowserTestCoordinator = {
     const types = [...new Set(request.items.map(groupFor))];
     if (types.length > 1) return { capability: "coordinated-basket-receipt/v1", protocolVersion: 1, route: "coordinated" };
     const type = types[0];
-    const quote = { quoteFingerprint: `browser-${type}-quote`, sale: { subtotalAmount: type === "legacy" ? 8 : 12, totalAmount: type === "legacy" ? 8 : 12, taxBreakdown: { pricingBasis: "inclusive", nhilRate: 2.5, getfundRate: 2.5, vatRate: 15, nhilAmount: 0.17, getfundAmount: 0.17, vatAmount: 1 } } };
+    const quote = { quoteFingerprint: `browser-${type}-quote`, ...(scenario === "admin-price-authorization" && type === "provisional" ? { mayAuthorizeEnteredPrices: true } : {}), sale: { subtotalAmount: type === "legacy" ? 8 : 12, totalAmount: type === "legacy" ? 8 : 12, taxBreakdown: { pricingBasis: "inclusive", nhilRate: 2.5, getfundRate: 2.5, vatRate: 15, nhilAmount: 0.17, getfundAmount: 0.17, vatAmount: 1 } } };
     return { capability: "coordinated-basket-receipt/v1", protocolVersion: 1, route: type, quote };
   },
   async quote(request) {
@@ -154,6 +154,13 @@ async function run() {
     await waitFor(() => document.querySelector("#modal")?.textContent.includes("Final payable total"), "Homogeneous provisional basket did not use the normal confirmation.");
     assert(calls.normal.length === 0 && calls.coordinator.length === 0, "Homogeneous provisional basket did not use the authoritative ordinary quote.");
     assert(state.sales.length === 0, "Review alone created a sale.");
+    return;
+  }
+  if (scenario === "admin-price-authorization") {
+    await addProvisional();
+    click("#completeSaleButton");
+    await waitFor(() => document.querySelector("#modal")?.textContent.includes("Completing this sale will approve the entered selling price."), "Admin price authorization confirmation wording did not render.");
+    assert(state.sales.length === 0, "Authorization wording appeared before a sale was committed.");
     return;
   }
   if (scenario === "stale-homogeneous") {

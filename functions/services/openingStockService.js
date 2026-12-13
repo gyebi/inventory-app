@@ -329,6 +329,18 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     return provisional?.latest?.saleUnit ? { [provisional.latest.saleUnit]: provisional.latest } : {};
   }
 
+  // An Admin's first-sale authorization is intentionally narrower than a
+  // full opening-stock setup: it makes one entered unit price reusable while
+  // the product remains uncounted and under the existing review process.
+  // The sibling unit is absent until it is separately entered and authorized.
+  function authorizedDetailsByUnit(provisional) {
+    if (provisional?.authorizedDetailsByUnit && typeof provisional.authorizedDetailsByUnit === "object" &&
+        !Array.isArray(provisional.authorizedDetailsByUnit)) {
+      return { ...provisional.authorizedDetailsByUnit };
+    }
+    return {};
+  }
+
   function assertConsistentProvisionalPackaging(details) {
     const configured = details.filter((entry) => entry.bulkUnit != null || entry.unitsPerBulk != null);
     if (configured.some((entry) => !entry.bulkUnit || !Number.isSafeInteger(entry.unitsPerBulk))) {
@@ -356,7 +368,11 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
         fail("invalid-argument", "All provisional lines for one product must use the same revision.");
       }
       const current = latestDetailsByUnit(provisional);
+      const authorized = authorizedDetailsByUnit(provisional);
       const requested = entries.map((entry) => entry.line.details);
+      if (requested.some((entry) => authorized[entry.saleUnit] && !sameProvisionalDetails(authorized[entry.saleUnit], entry))) {
+        fail("failed-precondition", "This unit has an approved opening-stock price. Use Price Changes to change it, then refresh the basket.");
+      }
       const hasBothUnits = new Set(requested.map((entry) => entry.saleUnit)).size === 2;
       if (hasBothUnits && requested.some((entry) => !entry.bulkUnit || !Number.isSafeInteger(entry.unitsPerBulk))) {
         fail("invalid-argument", "Base and bulk lines for one provisional product must both include the same packaging details.");
@@ -379,6 +395,11 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
 
   function activeSeller(profile) {
     return profile && ["admin", "sales"].includes(profile.role) &&
+      profile.active !== false && profile.isActive !== false;
+  }
+
+  function activeAdmin(profile) {
+    return profile && profile.role === "admin" &&
       profile.active !== false && profile.isActive !== false;
   }
 
@@ -519,7 +540,8 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       });
       const calculatedTax = calculateTax(subtotalPesewas, tax);
       const fingerprint = hash(JSON.stringify({ input, revisions, items, calculatedTax }));
-      return { provisionalOpeningStock: true, quoteFingerprint: fingerprint, sale: {
+      const requiresAuthorization = eligible.some(({ provisional, line }) => !authorizedDetailsByUnit(provisional)[line.details.saleUnit]);
+      return { provisionalOpeningStock: true, mayAuthorizeEnteredPrices: requiresAuthorization && activeAdmin(eligible[0].profile), quoteFingerprint: fingerprint, sale: {
         currency: "GHS", paymentMethod: input.paymentMethod, items,
         subtotalPesewas, subtotalAmount: subtotalPesewas / 100,
         taxBreakdown: legacyTax(calculatedTax), taxSettingsSnapshot: tax,
@@ -1017,14 +1039,18 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
 
   function provisionalSubmitInput(data) {
     if (!data || typeof data !== "object" || Array.isArray(data) ||
-        Object.keys(data).some((key) => !["idempotencyKey", "expectedQuoteFingerprint", "items", "paymentMethod"].includes(key))) {
+        Object.keys(data).some((key) => !["idempotencyKey", "expectedQuoteFingerprint", "items", "paymentMethod", "authorizeEnteredPrices"].includes(key))) {
       fail("invalid-argument", "Invalid provisional opening-stock sale request.");
     }
     const idempotencyKey = requestKey(data.idempotencyKey);
     if (typeof data.expectedQuoteFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(data.expectedQuoteFingerprint)) {
       fail("failed-precondition", "Review the current provisional quote before completing this sale.");
     }
+    if (data.authorizeEnteredPrices !== undefined && typeof data.authorizeEnteredPrices !== "boolean") {
+      fail("invalid-argument", "Price authorization must be confirmed explicitly.");
+    }
     return { idempotencyKey, expectedQuoteFingerprint: data.expectedQuoteFingerprint,
+      authorizeEnteredPrices: data.authorizeEnteredPrices === true,
       quoteData: provisionalQuoteInput({ items: data.items, paymentMethod: data.paymentMethod }) };
   }
 
@@ -1032,7 +1058,8 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     const uid = request.auth?.uid;
     if (!uid) fail("unauthenticated", "Sign in before completing a sale.");
     const input = provisionalSubmitInput(request.data);
-    const fingerprint = hash(JSON.stringify({ ...input.quoteData, expectedQuoteFingerprint: input.expectedQuoteFingerprint }));
+    const fingerprint = hash(JSON.stringify({ ...input.quoteData, expectedQuoteFingerprint: input.expectedQuoteFingerprint,
+      authorizeEnteredPrices: input.authorizeEnteredPrices }));
     const requestHash = hash(`${uid}\u0000${input.idempotencyKey}`);
     const requestRef = db.collection("provisionalOpeningStockSaleRequests").doc(requestHash);
     const saleId = `POSL-${requestHash.slice(0, 24)}`;
@@ -1061,6 +1088,9 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       }
       const eligible = await eligibleProvisionalLines(transaction, uid, input.quoteData.items);
       const profile = eligible[0].profile;
+      if (input.authorizeEnteredPrices && !activeAdmin(profile)) {
+        fail("permission-denied", "Only an active Admin can authorize an entered provisional selling price.");
+      }
       const taxDoc = await transaction.get(db.collection("settings").doc("tax"));
       if (!taxDoc.exists) fail("failed-precondition", "Business tax settings must be saved first.");
       const calculatedTax = calculateTax(quote.sale.subtotalPesewas, normalizedTax(taxDoc.data()));
@@ -1072,11 +1102,32 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       }
       const createdBy = actor(profile, uid);
       const committedAt = new Date().toISOString();
+      // Only units that have never been authorized are added here. A retry
+      // recovers before this point, and later sales at the saved price need no
+      // repeat authorization.
+      const priceAuthorizations = input.authorizeEnteredPrices
+        ? eligible.filter(({ provisional, line }) => !authorizedDetailsByUnit(provisional)[line.details.saleUnit])
+          .map(({ line }) => ({ productId: line.productId, saleUnit: line.details.saleUnit,
+            unit: line.details.saleUnit === "bulk" ? line.details.bulkUnit : line.details.baseUnit,
+            unitPricePesewas: line.details.unitPricePesewas,
+            setupRevision: plans.get(line.productId).revision,
+            authorizedBy: createdBy, authorizedAt: committedAt }))
+        : [];
+      const authorizationsByProduct = new Map();
+      for (const authorization of priceAuthorizations) {
+        const existing = authorizationsByProduct.get(authorization.productId) || {};
+        const line = input.quoteData.items.find((entry) => entry.productId === authorization.productId && entry.details.saleUnit === authorization.saleUnit);
+        authorizationsByProduct.set(authorization.productId, { ...existing, [authorization.saleUnit]: line.details });
+      }
       const writtenProducts = new Set();
       eligible.forEach(({ provisional, provisionalRef, line }) => {
         if (writtenProducts.has(line.productId)) return;
         writtenProducts.add(line.productId);
         const plan = plans.get(line.productId);
+        const newAuthorizations = authorizationsByProduct.get(line.productId) || {};
+        const authorizedUpdate = Object.keys(newAuthorizations).length
+          ? { authorizedDetailsByUnit: { ...authorizedDetailsByUnit(provisional), ...newAuthorizations } }
+          : {};
         if (plan.changed) {
           const revision = { productId: line.productId, revision: plan.revision, details: plan.latest,
             detailsByUnit: plan.latestByUnit, source: "cashier_sale", enteredBy: createdBy, enteredAt: committedAt };
@@ -1084,12 +1135,15 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
           transaction.set(provisionalRef, { productId: line.productId, status: "needs_review", revision: plan.revision,
             latest: plan.latest, latestByUnit: plan.latestByUnit, latestSource: "cashier_sale", latestEnteredBy: createdBy,
             createdBy: provisional?.createdBy || createdBy, createdAt: provisional?.createdAt || FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(), salesStarted: true }, { merge: true });
+            updatedAt: FieldValue.serverTimestamp(), salesStarted: true, ...authorizedUpdate }, { merge: true });
         } else {
-          transaction.update(provisionalRef, { salesStarted: true, updatedAt: FieldValue.serverTimestamp() });
+          transaction.update(provisionalRef, { salesStarted: true, updatedAt: FieldValue.serverTimestamp(), ...authorizedUpdate });
         }
       });
       const items = quote.sale.items.map((item) => ({ ...item }));
+      // This authorizes only the explicit unit prices carried by this sale.
+      // It neither supplies the other unit's price nor activates stock; later
+      // changes to an authorized unit go through Price Changes.
       const sale = {
         id: saleId, schemaVersion: 1, inventorySchemaVersion: 1,
         openingStock: true, provisionalOpeningStock: true, stockEffect: "unverified",
@@ -1104,11 +1158,17 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
         pricingCalculationVersion: calculatedTax.pricingCalculationVersion, taxBreakdown: legacyTax(calculatedTax),
         taxSettingsSnapshot: calculatedTax, totalAmountPesewas: calculatedTax.totalAmountPesewas,
         totalAmount: calculatedTax.totalAmountPesewas / 100, quoteFingerprint: quote.quoteFingerprint,
+        ...(priceAuthorizations.length ? { priceAuthorizations } : {}),
         provisionalRevisions: items.map((item) => ({ productId: item.productId, revision: item.provisionalRevision })), createdAt: committedAt,
         committedAt, syncStatus: "synced", cloudSyncedAt: committedAt
       };
       const response = { committed: true, saleId, sale };
       transaction.set(db.collection("sales").doc(saleId), { ...sale, serverCreatedAt: FieldValue.serverTimestamp() });
+      for (const authorization of priceAuthorizations) {
+        const authorizationRef = db.collection("provisionalOpeningStockProducts").doc(authorization.productId)
+          .collection("priceAuthorizations").doc(`${saleId}-${authorization.saleUnit}`);
+        transaction.set(authorizationRef, { ...authorization, saleId, serverAuthorizedAt: FieldValue.serverTimestamp() });
+      }
       transaction.set(requestRef, { uid, fingerprint, response, saleId, createdAt: committedAt, serverCreatedAt: FieldValue.serverTimestamp() });
       return response;
     });

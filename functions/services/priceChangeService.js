@@ -57,6 +57,18 @@ function createPriceChangeService({ db, FieldValue, HttpsError }) {
     : { basePricePesewas: cedisToPesewas(product.sellingPrice), bulkPricePesewas: cedisToPesewas(product.bulkSellingPrice) };
   const moneyOrNull = (value) => Number.isSafeInteger(value) && value > 0 ? value : null;
   const actor = (profile, uid) => ({ uid, fullName: String(profile.fullName || profile.displayName || profile.username || uid), username: String(profile.username || ""), role: profile.role });
+  const authorizedProvisionalUnits = (provisional) => {
+    const source = provisional?.authorizedDetailsByUnit;
+    if (!source || typeof source !== "object" || Array.isArray(source)) return {};
+    const units = {};
+    for (const unit of ["base", "bulk"]) {
+      const details = source[unit];
+      if (!details || details.saleUnit !== unit || !Number.isSafeInteger(details.unitPricePesewas) || details.unitPricePesewas < 1) continue;
+      if (unit === "bulk" && (!details.bulkUnit || !Number.isSafeInteger(details.unitsPerBulk) || details.unitsPerBulk < 1)) continue;
+      units[unit] = details;
+    }
+    return units;
+  };
 
   async function updateProductPrices(request) {
     const uid = request.auth?.uid;
@@ -64,25 +76,37 @@ function createPriceChangeService({ db, FieldValue, HttpsError }) {
     const input = readInput(request.data);
     const productRef = db.collection("products").doc(input.productId);
     const openingSetupRef = db.collection("openingStockProducts").doc(input.productId);
+    const provisionalRef = db.collection("provisionalOpeningStockProducts").doc(input.productId);
     const auditRef = db.collection("priceChanges").doc(`price_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`);
 
     return db.runTransaction(async (transaction) => {
-      const [profileSnapshot, productSnapshot, openingSetupSnapshot] = await Promise.all([
-        transaction.get(db.collection("users").doc(uid)), transaction.get(productRef), transaction.get(openingSetupRef)
+      const [profileSnapshot, productSnapshot, openingSetupSnapshot, provisionalSnapshot] = await Promise.all([
+        transaction.get(db.collection("users").doc(uid)), transaction.get(productRef), transaction.get(openingSetupRef), transaction.get(provisionalRef)
       ]);
       const profile = profileSnapshot.exists ? profileSnapshot.data() || {} : null;
       if (!profile || profile.active === false || profile.isActive === false || !["admin", "manager"].includes(profile.role)) fail("permission-denied", "Only an active Admin or Manager can change selling prices.");
       if (!productSnapshot.exists) fail("not-found", "This product no longer exists. Reload and try again.");
       const product = productSnapshot.data() || {};
       const openingSetup = openingSetupSnapshot.exists && openingSetupSnapshot.data()?.status === "unverified" ? openingSetupSnapshot.data() || {} : null;
+      const provisional = provisionalSnapshot.exists && provisionalSnapshot.data()?.status === "needs_review" ? provisionalSnapshot.data() || {} : null;
+      const provisionalUnits = !openingSetup ? authorizedProvisionalUnits(provisional) : {};
+      const provisionalPriceSource = Object.keys(provisionalUnits).length ? {
+        ...product, inventorySchemaVersion: 2,
+        sellingPricePesewas: provisionalUnits.base?.unitPricePesewas || null,
+        bulkSellingPricePesewas: provisionalUnits.bulk?.unitPricePesewas || null,
+        baseUnit: provisionalUnits.base?.baseUnit || provisionalUnits.bulk?.baseUnit || product.baseUnit,
+        bulkEnabled: Boolean(provisionalUnits.bulk), bulkUnit: provisionalUnits.bulk?.bulkUnit || null,
+        unitsPerBulk: provisionalUnits.bulk?.unitsPerBulk || null
+      } : null;
       const priceSource = openingSetup
         ? { ...product, inventorySchemaVersion: 2, sellingPricePesewas: openingSetup.basePricePesewas, bulkSellingPricePesewas: openingSetup.bulkPricePesewas, bulkEnabled: openingSetup.bulkEnabled, bulkUnit: openingSetup.bulkUnit, unitsPerBulk: openingSetup.unitsPerBulk }
-        : product;
+        : provisionalPriceSource || product;
       const bulkEnabled = supportsBulk(priceSource);
       if (hasOwn(input.changes, "bulkPricePesewas") && !bulkEnabled) fail("failed-precondition", "This individual-only product has no bulk price.");
       const current = currentPrices(priceSource);
       const changed = {};
       for (const key of Object.keys(input.changes)) {
+        if (current[key] === null) fail("failed-precondition", "Only an already authorized opening-stock unit can be changed here.");
         if (current[key] !== input.expectedPrices[key]) fail("aborted", "Selling prices changed after this screen was opened. Reload, review the current prices, and try again.");
         if (current[key] === input.changes[key]) fail("failed-precondition", "The submitted price is unchanged. Enter a different price.");
         changed[key] = { oldPricePesewas: current[key], newPricePesewas: input.changes[key] };
@@ -99,15 +123,34 @@ function createPriceChangeService({ db, FieldValue, HttpsError }) {
         if (Number(product.inventorySchemaVersion) === 2) update.bulkSellingPricePesewas = changed.bulkPricePesewas.newPricePesewas;
       }
       const savedAt = new Date().toISOString();
-      const audit = { id: auditRef.id, productId: input.productId, productName: String(product.name || ""), pricingSource: openingSetup ? "opening_stock_approval" : "product", changes: changed, notes: input.notes, actor: actor(profile, uid), savedAt, createdAt: savedAt, serverSavedAt: FieldValue.serverTimestamp() };
+      const audit = { id: auditRef.id, productId: input.productId, productName: String(product.name || ""), pricingSource: openingSetup ? "opening_stock_approval" : provisionalPriceSource ? "provisional_opening_authorization" : "product", changes: changed, notes: input.notes, actor: actor(profile, uid), savedAt, createdAt: savedAt, serverSavedAt: FieldValue.serverTimestamp() };
       if (openingSetup) {
         const setupUpdate = { updatedAt: FieldValue.serverTimestamp(), updatedBy: actor(profile, uid) };
         if (changed.basePricePesewas) setupUpdate.basePricePesewas = changed.basePricePesewas.newPricePesewas;
         if (changed.bulkPricePesewas) setupUpdate.bulkPricePesewas = changed.bulkPricePesewas.newPricePesewas;
         transaction.update(openingSetupRef, setupUpdate);
+      } else if (provisionalPriceSource) {
+        const changedBy = actor(profile, uid);
+        const nextAuthorized = { ...provisionalUnits };
+        const latestByUnit = { ...(provisional.latestByUnit || {}) };
+        for (const [key, change] of Object.entries(changed)) {
+          const unit = key === "basePricePesewas" ? "base" : "bulk";
+          nextAuthorized[unit] = { ...nextAuthorized[unit], unitPricePesewas: change.newPricePesewas, priceChangedBy: changedBy, priceChangedAt: savedAt };
+          latestByUnit[unit] = { ...(latestByUnit[unit] || nextAuthorized[unit]), unitPricePesewas: change.newPricePesewas };
+        }
+        const nextRevision = Number(provisional.revision || 0) + 1;
+        const latest = latestByUnit.bulk || latestByUnit.base || null;
+        transaction.update(provisionalRef, { authorizedDetailsByUnit: nextAuthorized, latestByUnit, latest, revision: nextRevision,
+          latestSource: "price_change", latestEnteredBy: changedBy, updatedAt: FieldValue.serverTimestamp() });
+        transaction.set(provisionalRef.collection("revisions").doc(String(nextRevision)), { productId: input.productId, revision: nextRevision,
+          details: latest, detailsByUnit: latestByUnit, source: "price_change", enteredBy: changedBy, enteredAt: savedAt,
+          replacesRevision: provisional.revision, priceChangeId: auditRef.id, serverEnteredAt: FieldValue.serverTimestamp() });
       } else transaction.update(productRef, update);
       transaction.set(auditRef, audit);
-      return { committed: true, priceChange: audit, product: openingSetup ? { id: productSnapshot.id, ...product } : { id: productSnapshot.id, ...product, ...update, updatedAt: savedAt, sellingPriceUpdatedAt: savedAt }, openingStockSetup: openingSetup ? { productId: input.productId, ...openingSetup, ...(changed.basePricePesewas ? { basePricePesewas: changed.basePricePesewas.newPricePesewas } : {}), ...(changed.bulkPricePesewas ? { bulkPricePesewas: changed.bulkPricePesewas.newPricePesewas } : {}) } : null };
+      const provisionalOpeningStock = provisionalPriceSource ? { productId: input.productId, ...provisional,
+        authorizedDetailsByUnit: Object.fromEntries(Object.entries(provisionalUnits).map(([unit, details]) => [unit, changed[unit === "base" ? "basePricePesewas" : "bulkPricePesewas"] ? { ...details, unitPricePesewas: changed[unit === "base" ? "basePricePesewas" : "bulkPricePesewas"].newPricePesewas } : details])),
+        revision: Number(provisional.revision || 0) + 1 } : null;
+      return { committed: true, priceChange: audit, product: openingSetup || provisionalPriceSource ? { id: productSnapshot.id, ...product } : { id: productSnapshot.id, ...product, ...update, updatedAt: savedAt, sellingPriceUpdatedAt: savedAt }, openingStockSetup: openingSetup ? { productId: input.productId, ...openingSetup, ...(changed.basePricePesewas ? { basePricePesewas: changed.basePricePesewas.newPricePesewas } : {}), ...(changed.bulkPricePesewas ? { bulkPricePesewas: changed.bulkPricePesewas.newPricePesewas } : {}) } : null, provisionalOpeningStock };
     });
   }
 

@@ -54,8 +54,15 @@ function createBasketCoordinatorService({ db, FieldValue, HttpsError, legacyServ
       if (Number(product.data()?.inventorySchemaVersion) === 2) fail("failed-precondition", "Authoritative v2 products remain restricted to secure checkout.");
       const provisionalPending = provisional.exists && provisional.data()?.status === "needs_review";
       const openingUncounted = opening.exists && opening.data()?.status === "unverified";
+      // A first provisional sale deliberately has no server record yet. Its
+      // entered details are not a stock classification: quoteProvisionalSale
+      // still proves zero-stock/no-history eligibility from server documents.
+      // They do tell the coordinator which established callable must validate
+      // this line instead of sending a zero-price product to legacy checkout.
+      const requestsProvisional = line.details !== undefined || line.expectedRevision !== undefined;
       if (provisionalPending && openingUncounted) fail("failed-precondition", "A product in this basket has incomplete checkout setup. Refresh inventory and ask a manager to review it before continuing.");
-      if (provisionalPending) groups.provisional.push(line);
+      if (requestsProvisional && openingUncounted) fail("failed-precondition", "This product now has approved opening-stock setup. Refresh the basket before continuing.");
+      if (provisionalPending || requestsProvisional) groups.provisional.push(line);
       else if (openingUncounted) groups.opening.push(line);
       else groups.legacy.push(line);
     }
@@ -78,7 +85,7 @@ function createBasketCoordinatorService({ db, FieldValue, HttpsError, legacyServ
     return JSON.parse(JSON.stringify(sale));
   }
   function publicAttempt(record) {
-    const groups = record.groups.map((group) => ({ type: group.type, status: group.status, quoteFingerprint: group.quoteFingerprint, saleId: group.saleId || null, sale: group.sale || null, items: group.items, itemCount: group.items.length }));
+    const groups = record.groups.map((group) => ({ type: group.type, status: group.status, quoteFingerprint: group.quoteFingerprint, saleId: group.saleId || null, sale: group.sale || null, items: group.items, itemCount: group.items.length, mayAuthorizeEnteredPrices: group.quote?.mayAuthorizeEnteredPrices === true }));
     const completed = groups.filter((group) => group.status === "completed");
     const sum = (key) => completed.reduce((total, group) => total + Number(group.sale?.[key] || 0), 0);
     const outstanding = groups.filter((group) => group.status !== "completed").reduce((total, group) => total + Number(group.quote?.sale?.totalAmount || 0), 0);
@@ -175,7 +182,8 @@ function createBasketCoordinatorService({ db, FieldValue, HttpsError, legacyServ
       // duplicate tab can safely overlap using the exact stable sale identity.
       group.status = "submitting";
       await loaded.ref.set({ groups: record.groups, lastSubmissionAt: FieldValue.serverTimestamp() }, { merge: true });
-      const data = { ...quoteRequest(group.type, group, record.paymentMethod), idempotencyKey: group.stableSaleKey, expectedQuoteFingerprint: group.quoteFingerprint };
+      const data = { ...quoteRequest(group.type, group, record.paymentMethod), idempotencyKey: group.stableSaleKey, expectedQuoteFingerprint: group.quoteFingerprint,
+        ...(group.type === "provisional" && group.quote?.mayAuthorizeEnteredPrices === true ? { authorizeEnteredPrices: true } : {}) };
       try {
         const nested = { auth: request.auth, data }; const response = group.type === "legacy" ? await legacyService.submitLegacySale(nested) : group.type === "opening" ? await openingStockService.submitSale(nested) : await openingStockService.submitProvisionalSale(nested);
         const saved = await db.collection("sales").doc(response.saleId).get();

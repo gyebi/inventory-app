@@ -468,9 +468,9 @@ export const getCheckoutConfirmation = async (cartItems = [], paymentMethod = "C
   return { secure: false };
 };
 
-export const createSale = async (cartItems = [], paymentMethod = "Cash", expectedQuoteFingerprint = "", openingStock = false, provisionalOpeningStock = false) => {
+export const createSale = async (cartItems = [], paymentMethod = "Cash", expectedQuoteFingerprint = "", openingStock = false, provisionalOpeningStock = false, authorizeEnteredPrices = false) => {
   if (provisionalOpeningStock) {
-    return submitProvisionalOpeningStockCheckout({ cartItems, paymentMethod, expectedQuoteFingerprint });
+    return submitProvisionalOpeningStockCheckout({ cartItems, paymentMethod, expectedQuoteFingerprint, authorizeEnteredPrices });
   }
   if (openingStock) return submitOpeningStockCheckout({ cartItems, paymentMethod, expectedQuoteFingerprint });
   if (expectedQuoteFingerprint || await isSecureSalesEnabled()) return submitSecureCheckout({ cartItems, paymentMethod, expectedQuoteFingerprint });

@@ -54,6 +54,10 @@ const provisionalProductId = `provisional-opening-water-${suffix}`;
 const provisionalBulkProductId = `provisional-opening-juice-${suffix}`;
 const provisionalMixedProductId = `provisional-opening-mixed-${suffix}`;
 const provisionalKnownPackagingProductId = `provisional-opening-known-packaging-${suffix}`;
+const authorizedBaseProductId = `authorized-opening-base-${suffix}`;
+const authorizedMixedProductId = `authorized-opening-mixed-${suffix}`;
+const authorizedIndividualProductId = `authorized-opening-individual-${suffix}`;
+const cashierAuthorizationProductId = `cashier-opening-authorization-${suffix}`;
 
 try {
   const secure = await getDoc(doc(admin.db, "settings", "secureSales"));
@@ -64,8 +68,65 @@ try {
     setDoc(doc(admin.db, "products", provisionalProductId), { name: "Synthetic provisional water", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() }),
     setDoc(doc(admin.db, "products", provisionalBulkProductId), { name: "Synthetic provisional juice", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() }),
     setDoc(doc(admin.db, "products", provisionalMixedProductId), { name: "Synthetic provisional mixed units", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() }),
-    setDoc(doc(admin.db, "products", provisionalKnownPackagingProductId), { name: "Synthetic provisional known packaging", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() })
+    setDoc(doc(admin.db, "products", provisionalKnownPackagingProductId), { name: "Synthetic provisional known packaging", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() }),
+    setDoc(doc(admin.db, "products", authorizedBaseProductId), { name: "Synthetic admin-authorized base", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() }),
+    setDoc(doc(admin.db, "products", authorizedMixedProductId), { name: "Synthetic admin-authorized mixed", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() }),
+    setDoc(doc(admin.db, "products", authorizedIndividualProductId), { name: "Synthetic admin-authorized individual", category: "Synthetic provisional", quantity: 0, active: true, bulkEnabled: false, createdAt: new Date().toISOString() }),
+    setDoc(doc(admin.db, "products", cashierAuthorizationProductId), { name: "Synthetic cashier authorization denied", category: "Synthetic provisional", quantity: 0, active: true, createdAt: new Date().toISOString() })
   ]);
+  // An admin's confirmation can authorize only the explicitly entered sale
+  // price. Quotes create no document; uncounted stock remains uncounted.
+  const authorizedBaseItems = [{ productId: authorizedBaseProductId, quantity: 1, details: { baseUnit: "Can", saleUnit: "base", unitPricePesewas: 400 }, expectedRevision: 0 }];
+  const authorizedBaseQuote = await admin.call("quoteProvisionalOpeningStockSale")({ items: authorizedBaseItems, paymentMethod: "cash" });
+  assert.equal(authorizedBaseQuote.data.mayAuthorizeEnteredPrices, true);
+  assert.equal((await getDoc(doc(admin.db, "provisionalOpeningStockProducts", authorizedBaseProductId))).exists(), false, "quote must not persist authorization or setup state");
+  const authorizedBasePayload = { idempotencyKey: `authorized-base-${suffix}`, items: authorizedBaseItems, paymentMethod: "cash", expectedQuoteFingerprint: authorizedBaseQuote.data.quoteFingerprint, authorizeEnteredPrices: true };
+  const authorizedBaseSale = await admin.call("submitProvisionalOpeningStockSale")(authorizedBasePayload);
+  assert.deepEqual((await admin.call("submitProvisionalOpeningStockSale")(authorizedBasePayload)).data, authorizedBaseSale.data);
+  const authorizedBaseRecord = (await getDoc(doc(admin.db, "sales", authorizedBaseSale.data.saleId))).data();
+  assert.deepEqual(authorizedBaseRecord?.priceAuthorizations?.map((entry) => [entry.saleUnit, entry.unit, entry.unitPricePesewas]), [["base", "Can", 400]]);
+  assert.equal((await getDoc(doc(admin.db, "openingStockProducts", authorizedBaseProductId))).exists(), false);
+  assert.equal((await getDoc(doc(admin.db, "openingStockBalances", authorizedBaseProductId))).exists(), false);
+  assert.equal((await getDoc(doc(admin.db, "products", authorizedBaseProductId))).data()?.quantity, 0);
+  await assert.rejects(() => setDoc(doc(sales.db, "provisionalOpeningStockProducts", authorizedBaseProductId, "priceAuthorizations", "forged"), { unitPricePesewas: 1 }), (error) => error.code === "permission-denied");
+  const reusableBaseItems = [{ productId: authorizedBaseProductId, quantity: 1, details: { baseUnit: "Can", saleUnit: "base", unitPricePesewas: 400 }, expectedRevision: 1 }];
+  const reusableBaseQuote = await sales.call("quoteProvisionalOpeningStockSale")({ items: reusableBaseItems, paymentMethod: "cash" });
+  assert.equal(reusableBaseQuote.data.mayAuthorizeEnteredPrices, false, "an already authorized Base price is reusable by a cashier");
+  const reusableBaseSale = await sales.call("submitProvisionalOpeningStockSale")({ idempotencyKey: `authorized-base-reuse-${suffix}`, items: reusableBaseItems, paymentMethod: "cash", expectedQuoteFingerprint: reusableBaseQuote.data.quoteFingerprint });
+  assert.equal((await getDoc(doc(sales.db, "sales", reusableBaseSale.data.saleId))).data()?.priceAuthorizations, undefined, "reuse must not create another authorization");
+  await assert.rejects(() => sales.call("quoteProvisionalOpeningStockSale")({ items: [{ ...reusableBaseItems[0], details: { ...reusableBaseItems[0].details, unitPricePesewas: 401 } }], paymentMethod: "cash" }), failCode("failed-precondition"));
+  const provisionalAuthorization = (await getDoc(doc(admin.db, "provisionalOpeningStockProducts", authorizedBaseProductId))).data();
+  assert.equal(provisionalAuthorization?.authorizedDetailsByUnit?.base?.unitPricePesewas, 400);
+  assert.equal(provisionalAuthorization?.authorizedDetailsByUnit?.bulk, undefined, "an unentered Bulk price must remain unapproved");
+  const changedAuthorizedPrice = await manager.call("updateProductPrices")({ productId: authorizedBaseProductId, expectedPrices: { basePricePesewas: 400 }, changes: { basePricePesewas: 425 }, notes: "Synthetic authorized opening price change" });
+  assert.equal(changedAuthorizedPrice.data.priceChange.pricingSource, "provisional_opening_authorization");
+  const revisedBaseItems = [{ ...reusableBaseItems[0], details: { ...reusableBaseItems[0].details, unitPricePesewas: 425 }, expectedRevision: 2 }];
+  const revisedBaseQuote = await sales.call("quoteProvisionalOpeningStockSale")({ items: revisedBaseItems, paymentMethod: "cash" });
+  assert.equal(revisedBaseQuote.data.mayAuthorizeEnteredPrices, false, "Price Changes keeps the authorized Base unit reusable");
+  await assert.rejects(() => sales.call("quoteProvisionalOpeningStockSale")({ items: [{ ...reusableBaseItems[0], expectedRevision: 2 }], paymentMethod: "cash" }), failCode("failed-precondition"));
+  assert.equal((await getDoc(doc(admin.db, "products", authorizedBaseProductId))).data()?.quantity, 0);
+
+  // Base and bulk amounts are independent explicit entries; no price is
+  // derived from the other unit when authorizing the mixed sale.
+  const authorizedMixedPackaging = { baseUnit: "Bottle", bulkUnit: "Crate", unitsPerBulk: 24 };
+  const authorizedMixedItems = [
+    { productId: authorizedMixedProductId, quantity: 2, details: { ...authorizedMixedPackaging, saleUnit: "base", unitPricePesewas: 375 }, expectedRevision: 0 },
+    { productId: authorizedMixedProductId, quantity: 1, details: { ...authorizedMixedPackaging, saleUnit: "bulk", unitPricePesewas: 8100 }, expectedRevision: 0 }
+  ];
+  const authorizedMixedQuote = await admin.call("quoteProvisionalOpeningStockSale")({ items: authorizedMixedItems, paymentMethod: "card" });
+  const authorizedMixedSale = await admin.call("submitProvisionalOpeningStockSale")({ idempotencyKey: `authorized-mixed-${suffix}`, items: authorizedMixedItems, paymentMethod: "card", expectedQuoteFingerprint: authorizedMixedQuote.data.quoteFingerprint, authorizeEnteredPrices: true });
+  assert.deepEqual((await getDoc(doc(admin.db, "sales", authorizedMixedSale.data.saleId))).data()?.priceAuthorizations?.map((entry) => [entry.saleUnit, entry.unitPricePesewas]).sort(), [["base", 375], ["bulk", 8100]]);
+
+  const authorizedIndividualItems = [{ productId: authorizedIndividualProductId, quantity: 2, details: { baseUnit: "Sachet", saleUnit: "base", unitPricePesewas: 125 }, expectedRevision: 0 }];
+  const authorizedIndividualQuote = await admin.call("quoteProvisionalOpeningStockSale")({ items: authorizedIndividualItems, paymentMethod: "cash" });
+  const authorizedIndividualSale = await admin.call("submitProvisionalOpeningStockSale")({ idempotencyKey: `authorized-individual-${suffix}`, items: authorizedIndividualItems, paymentMethod: "cash", expectedQuoteFingerprint: authorizedIndividualQuote.data.quoteFingerprint, authorizeEnteredPrices: true });
+  assert.deepEqual((await getDoc(doc(admin.db, "sales", authorizedIndividualSale.data.saleId))).data()?.priceAuthorizations?.map((entry) => [entry.saleUnit, entry.unit, entry.unitPricePesewas]), [["base", "Sachet", 125]]);
+
+  const cashierAuthorizationItems = [{ productId: cashierAuthorizationProductId, quantity: 1, details: { baseUnit: "Can", saleUnit: "base", unitPricePesewas: 400 }, expectedRevision: 0 }];
+  const cashierAuthorizationQuote = await sales.call("quoteProvisionalOpeningStockSale")({ items: cashierAuthorizationItems, paymentMethod: "cash" });
+  assert.equal(cashierAuthorizationQuote.data.mayAuthorizeEnteredPrices, false);
+  await assert.rejects(() => sales.call("submitProvisionalOpeningStockSale")({ idempotencyKey: `cashier-authorize-denied-${suffix}`, items: cashierAuthorizationItems, paymentMethod: "cash", expectedQuoteFingerprint: cashierAuthorizationQuote.data.quoteFingerprint, authorizeEnteredPrices: true }), failCode("permission-denied"));
+  assert.equal((await getDoc(doc(admin.db, "provisionalOpeningStockProducts", cashierAuthorizationProductId))).exists(), false, "a denied cashier authorization must not create provisional or audit state");
   const provisionalCheck = await sales.call("checkProvisionalOpeningStockEligibility")({ productId: provisionalProductId });
   assert.equal(provisionalCheck.data.eligible, true);
   await assert.rejects(() => setDoc(doc(sales.db, "provisionalOpeningStockProducts", provisionalProductId), { status: "needs_review" }), (error) => error.code === "permission-denied");
