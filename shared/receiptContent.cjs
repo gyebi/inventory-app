@@ -36,6 +36,55 @@ function formatTaxRate(value) {
   return `${amount(value).toFixed(1)}%`;
 }
 
+function pesewas(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function amountPesewas(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? Math.round(number * 100) : null;
+}
+
+function savedPesewas(sale, field) {
+  const pesewasField = `${field}Pesewas`;
+  const taxSources = [sale.taxSettingsSnapshot, sale.taxBreakdown, sale.tax]
+    .filter((tax) => tax && typeof tax === "object" && !Array.isArray(tax));
+  const values = [sale[pesewasField], ...taxSources.map((tax) => tax[pesewasField])];
+  for (const value of values) {
+    const exact = pesewas(value);
+    if (exact !== null) return exact;
+  }
+  for (const value of [sale[field], ...taxSources.map((tax) => tax[field])]) {
+    const converted = amountPesewas(value);
+    if (converted !== null) return converted;
+  }
+  return null;
+}
+
+function savedTaxRate(sale, field) {
+  const basisPointField = `${field}RateBasisPoints`;
+  const taxSources = [sale.taxSettingsSnapshot, sale.taxBreakdown, sale.tax]
+    .filter((tax) => tax && typeof tax === "object" && !Array.isArray(tax));
+  for (const tax of taxSources) {
+    const basisPoints = tax[basisPointField];
+    if (Number.isSafeInteger(basisPoints) && basisPoints >= 0) return basisPoints / 100;
+    const rate = Number(tax[`${field}Rate`]);
+    if (Number.isFinite(rate) && rate >= 0) return rate;
+  }
+  return null;
+}
+
+function savedTaxSource(sale) {
+  const tax = sale.taxSettingsSnapshot || sale.taxBreakdown || sale.tax;
+  return tax && typeof tax === "object" && !Array.isArray(tax) ? tax : null;
+}
+
+function sumPesewas(values) {
+  if (values.some((value) => !Number.isSafeInteger(value))) return null;
+  const total = values.reduce((sum, value) => sum + value, 0);
+  return Number.isSafeInteger(total) ? total : null;
+}
+
 function formatReceiptReference(saleOrId) {
   const rawId = typeof saleOrId === "object" && saleOrId !== null
     ? saleOrId.id
@@ -82,10 +131,64 @@ function getCashierName(sale = {}) {
   );
 }
 
+function receiptSection(item = {}) {
+  return item.receiptSource === "opening-stock" ? "opening-stock" : "counted-stock";
+}
+
+function sectionContent(items) {
+  const sections = [
+    { key: "counted-stock", title: "Counted stock", items: [] },
+    { key: "opening-stock", title: "Opening stock", items: [] },
+  ];
+  const byKey = new Map(sections.map((section) => [section.key, section]));
+  for (const item of items) byKey.get(receiptSection(item)).items.push(item);
+  return sections.filter((section) => section.items.length).map((section) => ({
+    ...section,
+    subtotalPesewas: sumPesewas(section.items.map((item) => item.totalPesewas)),
+  }));
+}
+
+function taxRateLabel(name, tax) {
+  const rates = tax.rates[name] || [];
+  if (tax.missingRates[name]) return `${name} (saved rate unavailable)`;
+  if (rates.length === 1) return `${name} ${formatTaxRate(rates[0])}`;
+  if (rates.length > 1) return `${name} (${rates.map(formatTaxRate).join(", ")})`;
+  return name;
+}
+
+function combinedTaxContent(componentSales) {
+  const components = componentSales.slice(0, 100);
+  const savedComponents = components.filter((sale) => savedTaxSource(sale));
+  if (!savedComponents.length) return { present: false };
+
+  const fields = ["vat", "nhil", "getfund", "tax"];
+  const tax = { present: true, enabled: savedComponents.some((sale) => savedTaxSource(sale).enabled !== false), amounts: {}, rates: {}, missingAmounts: {}, missingRates: {} };
+  for (const field of fields) {
+    const amountField = `${field}Amount`;
+    const values = components.map((sale) => savedPesewas(sale, amountField));
+    tax.amounts[field] = sumPesewas(values);
+    tax.missingAmounts[field] = values.some((value) => value === null);
+  }
+  for (const field of ["vat", "nhil", "getfund"]) {
+    const rates = components.map((sale) => savedTaxRate(sale, field));
+    tax.missingRates[field] = rates.some((rate) => rate === null);
+    tax.rates[field] = [...new Set(rates.filter((rate) => rate !== null))];
+  }
+  const bases = components.map((sale) => String(savedTaxSource(sale)?.pricingBasis || sale.pricingBasis || ""));
+  tax.hasInclusiveSale = bases.includes("inclusive");
+  tax.allInclusive = bases.length > 0 && bases.every((basis) => basis === "inclusive");
+  return tax;
+}
+
 function createReceiptContent(sale = {}) {
+  // Adapters may prepare this immutable display snapshot before sending it to
+  // another output. Do not normalize it again and lose combined-sale fields.
+  if (sale.receiptContentVersion === 2) return sale;
   const items = Array.isArray(sale.items) ? sale.items.slice(0, 100) : [];
   const combinedReceipt = sale.combinedReceipt === true;
-  const componentReferences = Array.isArray(sale.componentSaleIds) ? sale.componentSaleIds.map(formatReceiptReference) : [];
+  const componentReferences = (Array.isArray(sale.componentSaleIds) ? sale.componentSaleIds : Array.isArray(sale.componentReferences) ? sale.componentReferences : [])
+    .filter((value) => cleanText(value))
+    .map(formatReceiptReference);
   const receiptId = combinedReceipt
     ? (componentReferences.join(", ") || "N/A")
     : sale.receiptId
@@ -103,11 +206,16 @@ function createReceiptContent(sale = {}) {
       unit: cleanText(item.unitLabel ?? item.unit),
       unitPrice: amount(item.unitPrice),
       total: amount(item.total),
+      totalPesewas: savedPesewas(item, "lineTotal") ?? amountPesewas(item.total),
+      receiptSource: item.receiptSource,
     })),
     tax: getTaxBreakdown(sale),
-    totalAmount: amount(sale.totalAmount),
+    totalAmount: amount(sale.totalAmountPesewas) / 100 || amount(sale.totalAmount),
     combinedReceipt,
     componentReferences,
+    sections: combinedReceipt ? sectionContent(items.map((item = {}) => ({ ...item, totalPesewas: savedPesewas(item, "lineTotal") ?? amountPesewas(item.total) }))) : [],
+    combinedTax: combinedReceipt ? combinedTaxContent(Array.isArray(sale.componentSales) ? sale.componentSales : []) : null,
+    receiptContentVersion: 2,
   };
 }
 
@@ -170,28 +278,37 @@ function buildReceiptText(source = {}, { paperWidthMm = 58 } = {}) {
     center(receipt.business.address, lineWidth),
     center(`Tel: ${receipt.business.phone}`, lineWidth),
     center(receipt.business.email, lineWidth),
-    center(receipt.combinedReceipt ? "MULTI-SALE CUSTOMER RECEIPT" : "SALES RECEIPT", lineWidth),
+    center("SALES RECEIPT", lineWidth),
     "-".repeat(lineWidth),
-    "Receipt:",
-    ...wrapText(receipt.receiptId, lineWidth),
+    ...(receipt.combinedReceipt
+      ? ["Sale references:", ...(receipt.componentReferences.length ? receipt.componentReferences.flatMap((reference) => wrapText(reference, lineWidth)) : ["Not recorded"])]
+      : ["Receipt:", ...wrapText(receipt.receiptId, lineWidth)]),
     leftRight("Date:", receipt.date, lineWidth),
     leftRight("Cashier:", receipt.cashier, lineWidth),
-    ...(receipt.combinedReceipt ? ["Components:", ...receipt.componentReferences.flatMap((reference) => wrapText(reference, lineWidth)), "Amounts below are summed from saved component snapshots."] : []),
     "-".repeat(lineWidth),
   ];
 
-  for (const item of receipt.items) {
+  const addItem = (item) => {
     lines.push(...wrapText(item.name, lineWidth));
-    lines.push(leftRight(
-      `${item.quantity}${item.unit ? ` ${item.unit}` : ""} x ${item.unitPrice.toFixed(2)}`,
-      formatCurrency(item.total),
-      lineWidth
-    ));
+    lines.push(leftRight(`${item.quantity}${item.unit ? ` ${item.unit}` : ""} x ${item.unitPrice.toFixed(2)}`, formatCurrency(item.total), lineWidth));
+  };
+  if (receipt.combinedReceipt) {
+    for (const section of receipt.sections) {
+      lines.push(section.title);
+      for (const item of section.items) addItem({
+        name: cleanText(item.name, "Item"), quantity: formatQuantity(item.quantity), unit: cleanText(item.unitLabel ?? item.unit),
+        unitPrice: amount(item.unitPrice), total: amount(item.total),
+      });
+      if (section.subtotalPesewas === null) lines.push(leftRight(`${section.title} subtotal`, "Not recorded", lineWidth));
+      else lines.push(leftRight(`${section.title} subtotal`, formatCurrency(section.subtotalPesewas / 100), lineWidth));
+      lines.push("-".repeat(lineWidth));
+    }
+  } else {
+    for (const item of receipt.items) addItem(item);
+    lines.push("-".repeat(lineWidth));
   }
 
-  lines.push("-".repeat(lineWidth));
-
-  if (receipt.tax.enabled && receipt.tax.pricingBasis !== "component snapshots") {
+  if (!receipt.combinedReceipt && receipt.tax.enabled) {
     lines.push(leftRight(receipt.tax.pricingBasis === "inclusive" ? "Net (tax included)" : "Subtotal", formatCurrency(receipt.tax.subtotal), lineWidth));
     lines.push(leftRight(`NHIL ${formatTaxRate(receipt.tax.nhilRate)}`, formatCurrency(receipt.tax.nhilAmount), lineWidth));
     lines.push(leftRight(`GETFund ${formatTaxRate(receipt.tax.getfundRate)}`, formatCurrency(receipt.tax.getfundAmount), lineWidth));
@@ -199,13 +316,25 @@ function buildReceiptText(source = {}, { paperWidthMm = 58 } = {}) {
     lines.push(leftRight("Total Tax", formatCurrency(receipt.tax.taxAmount), lineWidth));
     if (receipt.tax.pricingBasis === "inclusive") lines.push(center("TAXES INCLUDED IN TOTAL", lineWidth));
   }
-  if (receipt.combinedReceipt && receipt.tax.enabled) {
-    lines.push(leftRight("Saved component tax", formatCurrency(receipt.tax.taxAmount), lineWidth));
+  if (receipt.combinedReceipt && receipt.combinedTax?.present) {
+    const tax = receipt.combinedTax;
+    if (tax.enabled) {
+      for (const field of ["nhil", "getfund", "vat"]) {
+        const label = taxRateLabel(field === "nhil" ? "NHIL" : field === "getfund" ? "GETFund" : "VAT", {
+          rates: { NHIL: tax.rates.nhil, GETFund: tax.rates.getfund, VAT: tax.rates.vat },
+          missingRates: { NHIL: tax.missingRates.nhil, GETFund: tax.missingRates.getfund, VAT: tax.missingRates.vat },
+        });
+        const saved = tax.amounts[field];
+        lines.push(leftRight(label, saved === null ? "Not recorded" : formatCurrency(saved / 100), lineWidth));
+      }
+      lines.push(leftRight("Total Tax", tax.amounts.tax === null ? "Not recorded" : formatCurrency(tax.amounts.tax / 100), lineWidth));
+      if (tax.hasInclusiveSale) lines.push(center(tax.allInclusive ? "Tax included in total" : "Tax included in total for applicable sales", lineWidth));
+    }
   }
 
   lines.push(
     "=".repeat(lineWidth),
-    leftRight("TOTAL", formatCurrency(receipt.totalAmount), lineWidth),
+    leftRight(receipt.combinedReceipt ? "FINAL PAYABLE TOTAL" : "TOTAL", formatCurrency(receipt.totalAmount), lineWidth),
     "=".repeat(lineWidth),
     "",
     center("Merry Christmas and a Prosperous New Year!", lineWidth),

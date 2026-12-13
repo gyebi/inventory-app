@@ -11,6 +11,7 @@ import {
   generateReceiptText,
 } from "../js/services/receiptService.js";
 import { createWebSerialPrinter } from "../js/services/webSerialPrinterService.js";
+import { buildCombinedReceipt } from "../js/services/combinedReceiptService.js";
 
 const require = createRequire(import.meta.url);
 const { buildReceipt } = require("../printer-bridge/formatter/receiptFormatter.js");
@@ -170,4 +171,33 @@ test("inclusive receipts use their saved snapshot while historical exclusive rec
   assert.match(inclusive, /Net \(tax included\)/);
   assert.doesNotMatch(historical, /TAXES INCLUDED IN TOTAL/);
   assert.match(historical, /Subtotal/);
+});
+
+test("combined saved-sale receipts have identical Browser, local, RawBT, and Web Serial content", async () => {
+  const combined = buildCombinedReceipt({ response: { groups: [
+    {
+      status: "completed", saleId: "LEG-abcdef0123456789", items: [{ productId: "verified", unit: "base", originalIndex: 0 }],
+      sale: { totalAmountPesewas: 600, taxSettingsSnapshot: { enabled: true, pricingBasis: "inclusive", vatRateBasisPoints: 1500, nhilRateBasisPoints: 250, getfundRateBasisPoints: 250, vatAmountPesewas: 75, nhilAmountPesewas: 13, getfundAmountPesewas: 12, taxAmountPesewas: 100 }, items: [{ productId: "verified", name: "Verified item", quantity: 3, saleUnit: "base", unit: "Each", unitPrice: 2, lineTotalPesewas: 600, total: 6 }] }
+    },
+    {
+      status: "completed", saleId: "OSL-123456789abcdef0", items: [{ productId: "opening", unit: "base", originalIndex: 1 }],
+      sale: { openingStock: true, totalAmountPesewas: 400, taxSettingsSnapshot: { enabled: true, pricingBasis: "inclusive", vatRateBasisPoints: 1500, nhilRateBasisPoints: 250, getfundRateBasisPoints: 250, vatAmountPesewas: 50, nhilAmountPesewas: 8, getfundAmountPesewas: 9, taxAmountPesewas: 67 }, items: [{ productId: "opening", name: "Opening item", quantity: 1, saleUnit: "base", unit: "Can", unitPrice: 4, lineTotalPesewas: 400, total: 4 }] }
+    }
+  ] } });
+  const expected = generateReceiptText(combined, { paperWidthMm: 58 });
+  const local = createLocalHelperReceiptJob(combined);
+  const rawBt = decodeRawBt(buildAndroidRawBtIntent(combined));
+  const port = createWebSerialPort();
+  const webSerial = createWebSerialPrinter({ serial: { async requestPort() { return port; }, addEventListener() {} }, storage: { getItem: () => null, setItem() {} } });
+  await webSerial.connect();
+  await webSerial.printSaleReceipt(combined);
+  const webSerialText = new TextDecoder().decode(port.writes[0]);
+
+  assert.equal(local.text, expected);
+  assert.equal(rawBt, `\x1b\x40${expected.trimEnd()}\n\n\n`);
+  assert.equal(webSerialText, `\x1b\x40${expected.trimEnd()}\n\n\n`);
+  assert.match(buildReceiptMarkup(combined), /Sale references:/);
+  assert.match(expected, /Counted stock/);
+  assert.match(expected, /Opening stock/);
+  assert.doesNotMatch(expected, /Receipt:\nN\/A/);
 });

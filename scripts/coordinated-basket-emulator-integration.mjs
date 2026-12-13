@@ -5,6 +5,7 @@ import { connectAuthEmulator, getAuth, signInWithEmailAndPassword, signOut } fro
 import { connectFirestoreEmulator, doc, getDoc, getFirestore, setDoc, terminate } from "firebase/firestore";
 import { connectFunctionsEmulator, getFunctions, httpsCallable } from "firebase/functions";
 import receiptContent from "../shared/receiptContent.cjs";
+import { buildCombinedReceipt } from "../js/services/combinedReceiptService.js";
 import { DEMO_EMULATOR_PROJECT_ID, LOCAL_EMULATOR_ENDPOINTS, SYNTHETIC_EMULATOR_FIREBASE_CONFIG, assertLocalEmulatorTarget } from "../js/utils/emulatorConfig.mjs";
 
 // This runner only writes uniquely prefixed synthetic records to the demo
@@ -147,10 +148,13 @@ try {
   assert.equal(componentSales[0].data().items[0].unitPrice, 2);
   assert.equal(componentSales[0].data().items[1].unitPrice, 17);
   assert.equal(componentSales[0].data().items.reduce((sum, line) => sum + line.actualQtySold, 0), 12, "base and bulk demand aggregates before allocation");
-  const expectedTotal = componentSales.reduce((sum, sale) => sum + sale.data().totalAmount, 0);
-  const expectedTax = componentSales.reduce((sum, sale) => sum + sale.data().taxBreakdown.taxAmount, 0);
-  const receipt = receiptContent.buildReceiptText({ combinedReceipt: true, componentSaleIds: normalDone.componentSaleIds, items: componentSales.flatMap((sale) => sale.data().items), totalAmount: expectedTotal, taxBreakdown: { enabled: true, pricingBasis: "component snapshots", taxAmount: expectedTax } });
-  assert.match(receipt, /MULTI-SALE CUSTOMER RECEIPT/); assert.match(receipt, /Saved component tax/);
+  const expectedTotalPesewas = componentSales.reduce((sum, sale) => sum + sale.data().totalAmountPesewas, 0);
+  const combined = buildCombinedReceipt({ response: normalDone });
+  const receipt = receiptContent.buildReceiptText(combined);
+  assert.equal(combined.totalAmountPesewas, expectedTotalPesewas, "combined receipt sums saved component amounts in integer pesewas");
+  assert.match(receipt, /SALES RECEIPT/); assert.match(receipt, /Sale references:/);
+  assert.match(receipt, /Counted stock/); assert.match(receipt, /Opening stock/);
+  assert.match(receipt, /FINAL PAYABLE TOTAL/); assert.match(receipt, /Tax included in total/);
 
   // 2 + 5: a known opening quote change happens after the verified component.
   // The saved partial record requires a new version/confirmation; an older
