@@ -30,10 +30,17 @@ const save = (value) => { localStorage.setItem(STORAGE_KEY, JSON.stringify(value
 const freshId = () => `basket-${crypto.randomUUID().replaceAll("-", "")}`;
 const wireItems = (cart) => cart.map((item) => ({ productId: item.productId, quantity: item.quantity, unit: item.saleUnit || item.unit || "base", ...(item.provisionalOpeningStock ? { details: item.provisionalDetails, expectedRevision: item.provisionalExpectedRevision } : {}) }));
 function payload(cart, paymentMethod, attempt) { return { protocolVersion: COORDINATED_BASKET_PROTOCOL_VERSION, attemptId: attempt.id, version: attempt.version, items: wireItems(cart), paymentMethod: PAYMENT[paymentMethod] || String(paymentMethod || "").toLowerCase() }; }
-function errorFor(error) {
+function errorFor(error, { preflight = false } = {}) {
   const message = String(error?.message || "Coordinated checkout could not be completed.");
+  const code = String(error?.code || "").replace("functions/", "");
+  // The classifier is read-only and runs before a coordinator or component
+  // sale can be created. A missing/mismatched callable therefore has a known
+  // non-commit outcome, unlike a later component-submission failure.
+  if (preflight && ["not-found", "internal"].includes(code)) {
+    return createAppError("Checkout service is updating. No sale was recorded. Refresh in a minute; if this continues, ask a manager to deploy matching POS and checkout-service versions.", { code: "basket/checkout-service-version", source: ERROR_FLAGS.SOURCE_FUNCTIONS, cause: error });
+  }
   if (unknown(error)) return createAppError("The component outcome is unknown. Your saved basket is locked; reconnect and resume this exact purchase. Do not start a replacement sale.", { code: "basket/unknown-outcome", source: ERROR_FLAGS.SOURCE_FUNCTIONS, retryable: true, cause: error });
-  return createAppError(message, { code: String(error?.code || "basket/failed").replace("functions/", ""), source: ERROR_FLAGS.SOURCE_FUNCTIONS, cause: error });
+  return createAppError(message, { code: code || "basket/failed", source: ERROR_FLAGS.SOURCE_FUNCTIONS, cause: error });
 }
 
 export function getSavedCoordinatedBasket() { return load(); }
@@ -49,7 +56,7 @@ export async function quoteBasketCheckout(cart, paymentMethod) {
       throw new Error("The server could not establish a checkout route. Refresh inventory and review the basket again; no sale was submitted.");
     }
     return response;
-  } catch (error) { throw errorFor(error); }
+  } catch (error) { throw errorFor(error, { preflight: true }); }
 }
 export async function quoteCoordinatedBasket(cart, paymentMethod) {
   const existing = load();
