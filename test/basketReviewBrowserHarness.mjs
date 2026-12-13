@@ -58,6 +58,11 @@ window.__jyaanoBrowserTestEligibility = (productId) => productId === "ceres-big"
   : { eligible: false };
 window.__jyaanoBrowserTestCoordinator = {
   async classify(request) {
+    if (scenario === "missing-classifier" || scenario === "opaque-classifier-error") {
+      const error = new Error(scenario === "missing-classifier" ? "not-found [404]" : "internal [0]");
+      error.code = scenario === "missing-classifier" ? "functions/not-found" : "functions/internal";
+      throw error;
+    }
     const groupFor = (line) => {
       if (scenario === "stale-homogeneous") return "legacy";
       return line.details ? "provisional" : line.productId === "five-star" ? "opening" : "legacy";
@@ -167,6 +172,17 @@ async function run() {
     await waitFor(() => document.querySelector("#modal")?.textContent.includes("Final payable total"), "A server route change during preflight did not reach ordinary checkout.");
     assert(calls.coordinator.length === 1, "The authoritative second preflight was not consulted.");
     assert(state.sales.length === 0, "Review alone created a sale.");
+    return;
+  }
+  if (scenario === "missing-classifier" || scenario === "opaque-classifier-error") {
+    addBase("bel-breeze", "1");
+    addBase("five-star", "1");
+    click("#completeSaleButton");
+    await waitFor(() => document.querySelector(".message.error")?.textContent.includes("Checkout service is updating"), "Missing routing callable did not produce operator recovery guidance.");
+    const message = document.querySelector(".message.error")?.textContent || "";
+    assert(message.includes("No sale was recorded"), "Missing routing callable did not confirm the non-commit outcome.");
+    assert(!message.includes("not-found") && !message.includes("internal"), "Routing classifier failure exposed transport details to the operator.");
+    assert(calls.coordinator.length === 0 && state.sales.length === 0, "Routing classifier failure created a coordinator or sale.");
     return;
   }
   await addMixedBasket();
