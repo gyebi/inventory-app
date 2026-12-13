@@ -1,6 +1,7 @@
 import { httpsCallable } from "firebase/functions";
 import { functions } from "../firebase.js";
 import { createAppError, ERROR_FLAGS } from "../utils/errorUtils.js";
+import { buildCombinedReceipt } from "./combinedReceiptService.js";
 
 export const COORDINATED_BASKET_PROTOCOL_VERSION = 1;
 const STORAGE_KEY = "jyaano_coordinated_basket_attempt";
@@ -96,19 +97,4 @@ export async function discoverCoordinatedBaskets() {
     return attempts;
   } catch (error) { throw errorFor(error); }
 }
-export function buildCombinedReceipt(attempt) {
-  const groups = attempt?.response?.groups || [];
-  if (!groups.length || groups.some((group) => group.status !== "completed" || !group.sale)) return null;
-  const components = groups.map((group) => group.sale);
-  // Each persisted group retains the cart index. Match only against saved
-  // component snapshots, then restore the customer's original basket order.
-  const items = groups.flatMap((group) => (group.sale?.items || []).map((item) => ({ item, originalIndex: group.items?.find((line) => line.productId === item.productId && line.unit === (item.saleUnit || item.unit))?.originalIndex ?? Number.MAX_SAFE_INTEGER }))).sort((left, right) => left.originalIndex - right.originalIndex).map((entry) => entry.item);
-  const sum = (key) => components.reduce((total, sale) => total + Number(sale[key] || sale.taxBreakdown?.[key] || 0), 0);
-  return {
-    combinedReceipt: true, componentSaleIds: components.map((sale) => sale.id), componentSales: components,
-    // This is a display-only receipt snapshot, not an accounting sale or new ID.
-    id: components.map((sale) => sale.id).join(", "), createdAt: components[components.length - 1]?.createdAt,
-    createdBy: components[0]?.createdBy, items, subtotalAmount: sum("subtotalAmount"), netAmount: sum("netAmount"), grossAmount: sum("grossAmount"), totalAmount: sum("totalAmount"),
-    taxBreakdown: { combinedSnapshots: true, enabled: components.some((sale) => sale.taxBreakdown?.enabled !== false), subtotal: sum("subtotalAmount"), vatAmount: sum("vatAmount"), nhilAmount: sum("nhilAmount"), getfundAmount: sum("getfundAmount"), taxAmount: sum("taxAmount"), pricingBasis: "component snapshots" }
-  };
-}
+export { buildCombinedReceipt };
