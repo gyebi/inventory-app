@@ -13,7 +13,7 @@ function fixture(seed = {}) {
     "products/water": { name: "Water", baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12, sellingPrice: 3, bulkSellingPrice: 32, quantity: 9, costPrice: 2 },
     ...seed
   })); let ids = 0;
-  const ref = (path) => ({ path, id: path.split("/").at(-1) });
+  const ref = (path) => ({ path, id: path.split("/").at(-1), collection(child) { return { doc(id) { return ref(`${path}/${child}/${id}`); } }; } });
   const db = {
     collection(name) { return { doc(id) { return ref(`${name}/${id || `auto-${++ids}`}`); } }; },
     async runTransaction(work) { const writes = []; const transaction = {
@@ -50,6 +50,26 @@ test("updates approved opening-stock prices at their quote source without changi
   await api.updateProductPrices(request({ basePricePesewas: 350, bulkPricePesewas: 3300 }));
   const setup = documents.get("openingStockProducts/water"); assert.equal(setup.basePricePesewas, 350); assert.equal(setup.bulkPricePesewas, 3300);
   assert.equal(documents.get("products/water").quantity, 9); assert.equal(documents.get("products/water").costPrice, 2);
+});
+test("changes only an already authorized provisional opening-stock unit through Price Changes", async () => {
+  const { api, documents } = fixture({
+    "products/water": { name: "Water", baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12, quantity: 0, costPrice: 2 },
+    "provisionalOpeningStockProducts/water": { productId: "water", status: "needs_review", revision: 1,
+      latest: { baseUnit: "Bottle", saleUnit: "base", bulkUnit: "Pack", unitsPerBulk: 12, unitPricePesewas: 300 },
+      latestByUnit: { base: { baseUnit: "Bottle", saleUnit: "base", bulkUnit: "Pack", unitsPerBulk: 12, unitPricePesewas: 300 } },
+      authorizedDetailsByUnit: { base: { baseUnit: "Bottle", saleUnit: "base", bulkUnit: "Pack", unitsPerBulk: 12, unitPricePesewas: 300 } } }
+  });
+  const result = await api.updateProductPrices(request({ basePricePesewas: 350 }, { basePricePesewas: 300 }));
+  const provisional = documents.get("provisionalOpeningStockProducts/water");
+  assert.equal(result.priceChange.pricingSource, "provisional_opening_authorization");
+  assert.equal(provisional.authorizedDetailsByUnit.base.unitPricePesewas, 350);
+  assert.equal(provisional.authorizedDetailsByUnit.bulk, undefined, "Price Changes cannot create approval for the unentered bulk unit");
+  assert.equal(provisional.latestByUnit.base.unitPricePesewas, 350);
+  assert.equal(provisional.revision, 2);
+  assert.equal(documents.get("provisionalOpeningStockProducts/water/revisions/2").source, "price_change");
+  assert.equal(documents.get("products/water").quantity, 0);
+  assert.equal(documents.get("products/water").sellingPrice, undefined);
+  await rejects(() => api.updateProductPrices(request({ bulkPricePesewas: 4300 }, { bulkPricePesewas: null })), "failed-precondition");
 });
 test("rejects unauthorized, invalid, and no-op requests without changing the product", async () => {
   const { api, documents } = fixture(); const before = structuredClone(documents.get("products/water"));

@@ -18,6 +18,7 @@ const suffix = Date.now().toString(36);
 const password = "DemoPass!123";
 const apps = [];
 const users = {
+  admin: { uid: `coordinator-admin-${suffix}`, email: `coordinator-admin-${suffix}@demo.jyaano.test`, role: "admin", fullName: "Coordinator Admin" },
   cashier: { uid: `coordinator-cashier-${suffix}`, email: `coordinator-cashier-${suffix}@demo.jyaano.test`, role: "sales", fullName: "Coordinator Cashier" },
   other: { uid: `coordinator-other-${suffix}`, email: `coordinator-other-${suffix}@demo.jyaano.test`, role: "sales", fullName: "Other Cashier" }
 };
@@ -63,7 +64,7 @@ for (const user of Object.values(users)) {
 }
 await admin.collection("settings").doc("secureSales").set({ enabled: false, syntheticCoordinatorFixture: suffix });
 await admin.collection("settings").doc("tax").set({ enabled: true, vatRate: 15, nhilRate: 2.5, getfundRate: 2.5, withholdingVatRate: 7, taxMode: "standard", pricingBasis: "inclusive", syntheticCoordinatorFixture: suffix });
-const cashier = await client("cashier"); const secondDevice = await client("second-device"); const other = await client("other", users.other);
+const adminSeller = await client("admin", users.admin); const cashier = await client("cashier"); const secondDevice = await client("second-device"); const other = await client("other", users.other);
 
 try {
   // The classifier is read-only and is the authority for browser routing.
@@ -73,6 +74,7 @@ try {
   assert.equal((await classify(cashier, [routed.items[0]])).route, "legacy");
   assert.equal((await classify(cashier, [routed.items[2]])).route, "opening");
   assert.equal((await classify(cashier, [routed.items[3]])).route, "provisional");
+  await expectReject(() => classify(cashier, [item(routed.opening, 1, "base", details, 0)]), "failed-precondition");
   for (const pair of [[routed.items[0], routed.items[2]], [routed.items[0], routed.items[3]], [routed.items[2], routed.items[3]]]) {
     assert.equal((await classify(cashier, pair)).route, "coordinated");
   }
@@ -96,6 +98,27 @@ try {
   const raceResult = await quote(cashier, basket(raceAttemptId, [routingRace.items[0], routingRace.items[2]]));
   assert.equal(raceResult.route, "legacy");
   assert.equal((await admin.collection("purchaseAttempts").doc(`${users.cashier.uid}_${raceAttemptId}`).get()).exists, false);
+
+  // Reproduce the first-entry route: a zero-stock product with no provisional
+  // document must be validated by the provisional callable, never sent to the
+  // legacy approved-price quote. An admin mixed basket authorizes only that
+  // explicit provisional line when its component sale commits.
+  const firstEntry = `coord-first-entry-${suffix}`;
+  await admin.collection("products").doc(firstEntry).set({ name: "First entry provisional", active: true, quantity: 0, baseUnit: "Can", createdAt: new Date().toISOString() });
+  const firstEntryLine = item(firstEntry, 1, "base", { baseUnit: "Can", saleUnit: "base", unitPricePesewas: 400 }, 0);
+  const firstEntryRoute = await classify(cashier, [firstEntryLine]);
+  assert.equal(firstEntryRoute.route, "provisional");
+  assert.equal((await admin.collection("provisionalOpeningStockProducts").doc(firstEntry).get()).exists, false, "routing/quote must remain read-only");
+  const adminMixed = await provision(admin, `coord-admin-mixed-${suffix}`);
+  const adminMixedPayload = basket(`coord-admin-mixed-${suffix}`, [adminMixed.items[0], firstEntryLine]);
+  const adminMixedQuote = await quote(adminSeller, adminMixedPayload);
+  assert.equal(adminMixedQuote.groups.find((group) => group.type === "provisional")?.mayAuthorizeEnteredPrices, true);
+  const adminMixedDone = (await adminSeller.submit(adminMixedPayload)).data;
+  const adminMixedSales = await Promise.all(adminMixedDone.componentSaleIds.map((id) => getDoc(doc(adminSeller.db, "sales", id))));
+  const authorizedComponent = adminMixedSales.find((entry) => entry.data()?.provisionalOpeningStock);
+  assert.deepEqual(authorizedComponent?.data()?.priceAuthorizations?.map((entry) => [entry.productId, entry.saleUnit, entry.unitPricePesewas]), [[firstEntry, "base", 400]]);
+  assert.equal((await getDoc(doc(adminSeller.db, "products", firstEntry))).data()?.quantity, 0);
+  assert.equal((await getDoc(doc(adminSeller.db, "openingStockBalances", firstEntry))).exists(), false);
 
   // Ordinary legacy checkout uses the authoritative quote and a stable
   // idempotency key; a replay cannot cause a duplicate deduction.

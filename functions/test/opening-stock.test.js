@@ -491,6 +491,84 @@ test("eligible unconfigured product commits a base-only provisional sale with im
   assert.equal(documents.get("provisionalOpeningStockProducts/water/revisions/1").source, "cashier_sale");
 });
 
+test("only an active Admin can authorize explicitly entered provisional unit prices at sale commit", async () => {
+  const { api, documents } = fixture({
+    "settings/tax": { enabled: true, taxMode: "standard", vatRate: 15, nhilRate: 2.5, getfundRate: 2.5, withholdingVatRate: 7 }
+  });
+  const productBefore = structuredClone(documents.get("products/water"));
+  const packaging = { baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12 };
+  const items = [provisionalLine({ quantity: 2, details: { ...packaging, saleUnit: "base", unitPricePesewas: 400 } })];
+  const quote = await api.quoteProvisionalSale(provisionalRequest({ items, paymentMethod: "cash" }, "admin"));
+  assert.equal(quote.mayAuthorizeEnteredPrices, true);
+  assert.equal(documents.has("provisionalOpeningStockProducts/water"), false, "a quote must not create setup or authorization state");
+  const payload = { items, paymentMethod: "cash", idempotencyKey: "admin-price-auth-retry-001",
+    expectedQuoteFingerprint: quote.quoteFingerprint, authorizeEnteredPrices: true };
+  const first = await api.submitProvisionalSale(provisionalRequest(payload, "admin"));
+  assert.deepEqual(await api.submitProvisionalSale(provisionalRequest(payload, "admin")), first, "the stable retry must recover the original authorization and sale");
+  const sale = documents.get(`sales/${first.saleId}`);
+  assert.equal(sale.priceAuthorizations.length, 1);
+  assert.deepEqual(sale.priceAuthorizations.map((entry) => [entry.saleUnit, entry.unitPricePesewas, entry.setupRevision]), [["base", 400, 1]]);
+  assert(sale.priceAuthorizations.every((entry) => entry.authorizedBy.uid === "admin" && typeof entry.authorizedAt === "string"));
+  assert.equal(documents.get(`provisionalOpeningStockProducts/water/priceAuthorizations/${first.saleId}-base`).unitPricePesewas, 400);
+  assert.equal(documents.has(`provisionalOpeningStockProducts/water/priceAuthorizations/${first.saleId}-bulk`), false);
+  assert.equal(documents.get("provisionalOpeningStockProducts/water").authorizedDetailsByUnit.base.unitPricePesewas, 400);
+  assert.equal(documents.get("provisionalOpeningStockProducts/water").authorizedDetailsByUnit.bulk, undefined, "the unentered bulk unit remains unapproved");
+  assert.deepEqual(documents.get("products/water"), productBefore, "authorization must not create stock, alter product prices, or deduct uncounted stock");
+  assert.equal(documents.has("openingStockProducts/water"), false);
+  assert.equal(documents.has("openingStockBalances/water"), false);
+
+  const laterBaseItems = [provisionalLine({ expectedRevision: 1, details: { ...packaging, saleUnit: "base", unitPricePesewas: 400 } })];
+  const cashierQuote = await api.quoteProvisionalSale(provisionalRequest({
+    items: laterBaseItems, paymentMethod: "cash"
+  }, "sales"));
+  assert.equal(cashierQuote.mayAuthorizeEnteredPrices, false, "the stored base authorization is reusable without a repeated Admin confirmation");
+  const later = await api.submitProvisionalSale(provisionalRequest({
+    items: laterBaseItems, paymentMethod: "cash", idempotencyKey: "cashier-authorized-base-reuse-001", expectedQuoteFingerprint: cashierQuote.quoteFingerprint
+  }, "sales"));
+  assert.equal(documents.get(`sales/${later.saleId}`).priceAuthorizations, undefined);
+  assert.equal(documents.get("provisionalOpeningStockProducts/water").authorizedDetailsByUnit.base.unitPricePesewas, 400);
+  await rejectsCode(() => api.quoteProvisionalSale(provisionalRequest({
+    items: [provisionalLine({ expectedRevision: 1, details: { ...packaging, saleUnit: "base", unitPricePesewas: 401 } })], paymentMethod: "cash"
+  }, "sales")), "failed-precondition");
+
+  const unenteredBulkItems = [provisionalLine({ expectedRevision: 1, details: { ...packaging, saleUnit: "bulk", unitPricePesewas: 4300 } })];
+  const adminBulkQuote = await api.quoteProvisionalSale(provisionalRequest({ items: unenteredBulkItems, paymentMethod: "cash" }, "admin"));
+  assert.equal(adminBulkQuote.mayAuthorizeEnteredPrices, true, "the unentered bulk unit still needs its own explicit authorization");
+  assert.equal(documents.get("provisionalOpeningStockProducts/water").authorizedDetailsByUnit.bulk, undefined);
+  const cashierBulkQuote = await api.quoteProvisionalSale(provisionalRequest({
+    items: unenteredBulkItems, paymentMethod: "cash"
+  }, "sales"));
+  assert.equal(cashierBulkQuote.mayAuthorizeEnteredPrices, false, "cashiers retain the review-only provisional flow");
+  const beforeCashierAttempt = structuredClone([...documents.entries()]);
+  await rejectsCode(() => api.submitProvisionalSale(provisionalRequest({
+    items: unenteredBulkItems, paymentMethod: "cash",
+    idempotencyKey: "cashier-price-auth-denied-001", expectedQuoteFingerprint: cashierBulkQuote.quoteFingerprint, authorizeEnteredPrices: true
+  }, "sales")), "permission-denied");
+  assert.deepEqual([...documents.entries()], beforeCashierAttempt);
+
+});
+
+test("provisional price authorization rechecks role and opening/count approval changes before an atomic commit", async () => {
+  const { api, documents } = fixture();
+  const quote = await api.quoteProvisionalSale(provisionalQuote({}, "admin"));
+  documents.set("users/admin", { role: "sales", active: true });
+  await rejectsCode(() => api.submitProvisionalSale(provisionalRequest({ ...provisionalQuote().data,
+    idempotencyKey: "admin-role-changed-price-auth-001", expectedQuoteFingerprint: quote.quoteFingerprint, authorizeEnteredPrices: true
+  }, "admin")), "permission-denied");
+  assert.equal(documents.has("sales/POSL-"), false);
+  assert.equal(documents.has("provisionalOpeningStockProducts/water"), false);
+
+  documents.set("users/admin", { role: "admin", active: true });
+  const fresh = await api.quoteProvisionalSale(provisionalQuote({}, "admin"));
+  documents.set("openingStockProducts/water", { productId: "water", status: "counting", revision: 1 });
+  documents.set("openingStockCounts/water", { productId: "water", status: "counting" });
+  await rejectsCode(() => api.submitProvisionalSale(provisionalRequest({ ...provisionalQuote().data,
+    idempotencyKey: "admin-count-race-price-auth-001", expectedQuoteFingerprint: fresh.quoteFingerprint, authorizeEnteredPrices: true
+  }, "admin")), "failed-precondition");
+  assert.equal([...documents.keys()].filter((path) => path.startsWith("sales/")).length, 0);
+  assert.equal([...documents.keys()].filter((path) => path.includes("priceAuthorizations/")).length, 0);
+});
+
 test("base-only provisional sales may retain known packaging without becoming bulk sales", async () => {
   const { api, documents } = fixture();
   const details = provisionalDetails({ bulkUnit: "Pack", unitsPerBulk: 16 });

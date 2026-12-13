@@ -751,12 +751,14 @@ async function confirmSale() {
         <strong>Final payable total <b>${app.formatReceiptCurrency(confirmation.sale.totalAmount)}</b></strong>
       </div>
     ` : confirmation.coordinatedBasket ? `<strong>Combined payable total <b>${app.formatReceiptCurrency(combinedTotal)}</b></strong><small>One confirmation records the preflighted component sales in order. A single customer printout is available only after every component is saved.</small>` : `<strong>${app.formatReceiptCurrency(getCartTotal())}</strong>`;
+    const authorizesEnteredPrice = confirmation.mayAuthorizeEnteredPrices === true || confirmation.groups?.some((group) => group.mayAuthorizeEnteredPrices === true);
     app.openModal(`
     <section class="sale-confirmation">
       <p class="jyaano-eyebrow">Checkout confirmation</p>
       <h3>Complete this sale?</h3>
       <p>${saleCart.length} line item${saleCart.length === 1 ? "" : "s"} · ${selectedSalePaymentMethod}</p>
       ${authoritativeTotals}
+      ${authorizesEnteredPrice ? "<p class=\"field-hint\"><strong>Completing this sale will approve the entered selling price.</strong></p>" : ""}
       <small>Confirm once to record the sale. Receipt delivery is selected after the completed sale.</small>
       <div><button id="confirmSaleButton" class="sale-complete-button" type="button" onclick="recordSale()">Confirm & complete</button></div>
     </section>
@@ -807,7 +809,7 @@ async function recordSale() {
     }
     const sale = pendingCheckoutQuote?.legacy
       ? await submitLegacyCheckout({ cartItems: saleCart, paymentMethod: selectedSalePaymentMethod, expectedQuoteFingerprint: pendingCheckoutQuote.quoteFingerprint })
-      : await createSale(saleCart, selectedSalePaymentMethod, pendingCheckoutQuote?.quoteFingerprint || "", pendingCheckoutQuote?.openingStock === true, pendingCheckoutQuote?.provisionalOpeningStock === true);
+      : await createSale(saleCart, selectedSalePaymentMethod, pendingCheckoutQuote?.quoteFingerprint || "", pendingCheckoutQuote?.openingStock === true, pendingCheckoutQuote?.provisionalOpeningStock === true, pendingCheckoutQuote?.mayAuthorizeEnteredPrices === true);
 
     if (!state.sales.some((entry) => entry.id === sale.id)) state.sales.push(sale);
     app.saveState();
