@@ -1,10 +1,13 @@
 import { saveProductToCloud } from "../services/cloudProductService.js";
+import { reviewLegacyProductPackaging } from "../services/legacyPackagingReviewService.js";
 import { createAppError, ERROR_FLAGS, logAppError, toUserMessage } from "../utils/errorUtils.js";
-import { sortPresentationValues } from "../utils/presentationSort.js";
+import { sortPresentationValues, sortProductsForPresentation } from "../utils/presentationSort.js";
 
 const CLOUD_SAVE_TIMEOUT_MS = 20000;
 
 const { state, renderPage, saveState, navigate } = window.app;
+
+let packagingReviewProductId = "";
 
 function getCategoryOptions() {
   const categories = Array.isArray(state.settings?.categories) && state.settings.categories.length > 0
@@ -17,6 +20,7 @@ function getCategoryOptions() {
 function renderAddProduct(error = "") {
   const categoryOptions = sortPresentationValues(getCategoryOptions());
   const canEditCategory = state.user?.role === "admin";
+  const packagingReviewList = canEditCategory ? renderPackagingReviewList() : "";
 
   renderPage(`
     <div class="page-title">
@@ -68,7 +72,130 @@ function renderAddProduct(error = "") {
 
       <button id="addProductButton" onclick="addProduct()">Add Product</button>
     </div>
+    ${packagingReviewList}
   `);
+}
+
+function renderPackagingReviewList() {
+  const products = state.products.filter((product) => Number(product.inventorySchemaVersion) !== 2 && product.active !== false && product.isActive !== false);
+  return `
+    <section class="panel">
+      <h3>Review units &amp; packaging</h3>
+      <p>Admin-only. Correct a legacy product’s verified unit setup and enter a fresh physical count. Historical receipts and sales are not changed.</p>
+      ${products.length ? `<div class="form-column">${sortProductsForPresentation(products).map((product) => `
+        <div class="inventory-row">
+          <div><strong>${escapeHtml(product.name)}</strong><br><small>${escapeHtml(`${product.baseUnit || "base"} / ${product.bulkUnit || "bulk"} ×${product.unitsPerBulk || 1} · ${product.quantity || 0} ${product.baseUnit || "units"}`)}</small>${product.packagingNeedsReview ? "<br><small class=\"message error\">Packaging needs review</small>" : ""}</div>
+          <button type="button" onclick="openPackagingReview('${eventProductId(product.id)}')">Review units &amp; packaging</button>
+        </div>`).join("")}</div>` : "<p class=\"field-hint\">No active legacy products are available for review.</p>"}
+    </section>`;
+}
+
+function eventProductId(productId) {
+  return encodeURIComponent(String(productId)).replace(/'/g, "%27");
+}
+
+function getPackagingReviewProduct() {
+  return state.products.find((product) => product.id === packagingReviewProductId) || null;
+}
+
+function renderPackagingReview(error = "", values = {}, notice = "") {
+  const product = getPackagingReviewProduct();
+  if (!product) {
+    packagingReviewProductId = "";
+    renderAddProduct(error || "That product is no longer available. Reload Products and try again.");
+    return;
+  }
+  const oldBase = String(product.baseUnit || "base unit");
+  const oldBulk = String(product.bulkUnit || "bulk unit");
+  const oldUnits = Number(product.unitsPerBulk || 1);
+  renderPage(`
+    <div class="page-title">
+      <h2>Review units &amp; packaging</h2>
+      <p>Admin-only audited reconciliation for ${escapeHtml(product.name)}.</p>
+    </div>
+    ${error ? `<div class="message error">${escapeHtml(error)}</div>` : ""}
+    ${notice ? `<div class="message success">${escapeHtml(notice)}</div>` : ""}
+    <div class="form-column panel">
+      <div class="sync-panel"><strong>Old setup</strong><br>${escapeHtml(`${oldBase} / ${oldBulk} ×${oldUnits}`)}<br>Recorded stock: ${escapeHtml(`${Number(product.quantity || 0)} ${oldBase}`)}</div>
+      <div class="form-row"><label for="reviewBaseUnit">Verified base unit</label><input id="reviewBaseUnit" value="${escapeHtml(values.baseUnit || "")}" oninput="updatePackagingReviewPreview()" placeholder="e.g. Bottle"></div>
+      <div class="form-row"><label for="reviewBulkUnit">Verified bulk unit</label><input id="reviewBulkUnit" value="${escapeHtml(values.bulkUnit || "")}" oninput="updatePackagingReviewPreview()" placeholder="e.g. Pack"></div>
+      <div class="form-row"><label for="reviewUnitsPerBulk">Base units in verified bulk unit</label><input id="reviewUnitsPerBulk" type="number" min="1" step="1" value="${escapeHtml(values.unitsPerBulk || "")}" oninput="updatePackagingReviewPreview()"></div>
+      <div class="form-row"><label for="reviewPhysicalCount">Physical count in the proposed base unit</label><input id="reviewPhysicalCount" type="number" min="0" step="1" value="${escapeHtml(values.reconciledBaseQuantity ?? "")}" oninput="updatePackagingReviewPreview()"></div>
+      <div id="packagingReviewPreview" class="sync-panel"></div>
+      <div class="form-row"><label for="reviewNotes">Reason and count notes</label><textarea id="reviewNotes" rows="4" placeholder="Describe the verified pack size and physical count.">${escapeHtml(values.notes || "")}</textarea></div>
+      <p class="field-hint">Saving changes the product’s current units and quantity only from the physical count entered above. It does not convert the old quantity, change selling prices, or rewrite sales and receipts.</p>
+      <button type="button" onclick="savePackagingReview()">Save reviewed packaging &amp; reconciled stock</button>
+      <button type="button" onclick="backToProducts()">Cancel</button>
+    </div>
+  `);
+  updatePackagingReviewPreview();
+}
+
+function collectPackagingReviewValues() {
+  const inputValue = (id) => /** @type {HTMLInputElement | HTMLTextAreaElement | null} */ (document.getElementById(id))?.value || "";
+  return {
+    baseUnit: inputValue("reviewBaseUnit").trim(),
+    bulkUnit: inputValue("reviewBulkUnit").trim(),
+    unitsPerBulk: inputValue("reviewUnitsPerBulk"),
+    reconciledBaseQuantity: inputValue("reviewPhysicalCount"),
+    notes: inputValue("reviewNotes")
+  };
+}
+
+function updatePackagingReviewPreview() {
+  const preview = document.getElementById("packagingReviewPreview");
+  const product = getPackagingReviewProduct();
+  if (!preview || !product) return;
+  const values = collectPackagingReviewValues();
+  const proposedCount = values.reconciledBaseQuantity === "" ? null : Number(values.reconciledBaseQuantity);
+  const validPackaging = values.baseUnit && values.bulkUnit && Number.isInteger(Number(values.unitsPerBulk)) && Number(values.unitsPerBulk) >= 1;
+  const validCount = Number.isInteger(proposedCount) && proposedCount >= 0;
+  const oldQuantity = Number(product.quantity || 0);
+  const baseChanged = values.baseUnit && values.baseUnit !== product.baseUnit;
+  const impact = !validCount ? "Enter a fresh physical count in the proposed base unit. No quantity will be converted automatically."
+    : baseChanged ? `Old recorded stock: ${oldQuantity} ${escapeHtml(product.baseUnit || "base unit")}. Proposed reconciled stock: ${proposedCount} ${escapeHtml(values.baseUnit)}. Units changed, so no numeric stock difference is inferred.`
+      : `Old recorded stock: ${oldQuantity} ${escapeHtml(product.baseUnit || "base unit")}. Proposed reconciled stock: ${proposedCount} ${escapeHtml(values.baseUnit || product.baseUnit || "base unit")}. Stock difference: ${proposedCount - oldQuantity}.`;
+  preview.innerHTML = `<strong>Proposed setup</strong><br>${validPackaging ? escapeHtml(`${values.baseUnit} / ${values.bulkUnit} ×${Number(values.unitsPerBulk)}`) : "Enter all verified units and pack size."}<br><br><strong>Stock impact</strong><br>${impact}`;
+}
+
+function openPackagingReview(encodedProductId) {
+  if (state.user?.role !== "admin") {
+    renderAddProduct("Only an Admin can review units and packaging.");
+    return;
+  }
+  packagingReviewProductId = decodeURIComponent(encodedProductId);
+  renderPackagingReview();
+}
+
+function backToProducts() {
+  packagingReviewProductId = "";
+  renderAddProduct();
+}
+
+async function savePackagingReview() {
+  const product = getPackagingReviewProduct();
+  const values = collectPackagingReviewValues();
+  const unitsPerBulk = Number(values.unitsPerBulk);
+  const reconciledBaseQuantity = Number(values.reconciledBaseQuantity);
+  if (!product) return backToProducts();
+  if (!values.baseUnit || !values.bulkUnit || !Number.isInteger(unitsPerBulk) || unitsPerBulk < 1) return renderPackagingReview("Enter a verified base unit, bulk unit, and whole-number pack size.", values);
+  if (values.baseUnit.toLowerCase() === "each" && values.bulkUnit.toLowerCase() === "each" && unitsPerBulk === 1) return renderPackagingReview("Each / Each ×1 remains unresolved. Enter the verified packaging.", values);
+  if (!Number.isInteger(reconciledBaseQuantity) || reconciledBaseQuantity < 0) return renderPackagingReview("Enter the physical count as a whole number of proposed base units.", values);
+  if (!values.notes.trim()) return renderPackagingReview("Enter notes describing the verified pack size and physical count.", values);
+  try {
+    const confirmed = await reviewLegacyProductPackaging({
+      productId: product.id,
+      expected: { packaging: { baseUnit: product.baseUnit, bulkUnit: product.bulkUnit, unitsPerBulk: Number(product.unitsPerBulk) }, quantity: Number(product.quantity || 0) },
+      proposed: { baseUnit: values.baseUnit, bulkUnit: values.bulkUnit, unitsPerBulk },
+      reconciledBaseQuantity,
+      notes: values.notes.trim()
+    });
+    Object.assign(product, confirmed.product || {});
+    saveState();
+    renderPackagingReview("", {}, `Saved with packaging audit ${confirmed.auditId}. The POS can now check the corrected units against their existing approved prices.`);
+  } catch (error) {
+    renderPackagingReview(toUserMessage(error, "Unable to save the reviewed packaging."), values);
+  }
 }
 
 function createNewProductId() {
@@ -211,6 +338,11 @@ function withTimeout(promise, timeoutMs, message) {
   ]);
 }
 
-window.renderAddProduct = renderAddProduct;
-window.addProduct = addProduct;
-window.formatStock = formatStock;
+const globalWindow = /** @type {any} */ (window);
+globalWindow.renderAddProduct = renderAddProduct;
+globalWindow.addProduct = addProduct;
+globalWindow.formatStock = formatStock;
+globalWindow.openPackagingReview = openPackagingReview;
+globalWindow.backToProducts = backToProducts;
+globalWindow.updatePackagingReviewPreview = updatePackagingReviewPreview;
+globalWindow.savePackagingReview = savePackagingReview;

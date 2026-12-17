@@ -12,6 +12,7 @@ const { createLegacyStocktakingService } = require("./services/legacyStocktaking
 const { createOpeningStockService } = require("./services/openingStockService");
 const { createPriceChangeService } = require("./services/priceChangeService");
 const { createLegacyPriceInitializationService } = require("./services/legacyPriceInitializationService");
+const { createLegacyPackagingReviewService } = require("./services/legacyPackagingReviewService");
 const { createCoordinatedLegacySaleService } = require("./services/coordinatedLegacySaleService");
 const { createBasketCoordinatorService } = require("./services/basketCoordinatorService");
 
@@ -28,6 +29,7 @@ const legacyStocktakingService = createLegacyStocktakingService({ db, FieldValue
 const openingStockService = createOpeningStockService({ db, FieldValue, HttpsError });
 const priceChangeService = createPriceChangeService({ db, FieldValue, HttpsError });
 const legacyPriceInitializationService = createLegacyPriceInitializationService({ db, FieldValue, HttpsError });
+const legacyPackagingReviewService = createLegacyPackagingReviewService({ db, FieldValue, HttpsError });
 const coordinatedLegacySaleService = createCoordinatedLegacySaleService({ db, FieldValue, HttpsError });
 const basketCoordinatorService = createBasketCoordinatorService({
   db, FieldValue, HttpsError, legacyService: coordinatedLegacySaleService,
@@ -482,6 +484,10 @@ exports.checkLegacyPosPrice = onCall(
 exports.initializeLegacyProductPrice = onCall(
   { cors: ALLOWED_ORIGINS },
   async (request) => legacyPriceInitializationService.initializeLegacyProductPrice(request)
+);
+exports.reviewLegacyProductPackaging = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => legacyPackagingReviewService.reviewLegacyProductPackaging(request)
 );
 // Coordinator documents are server-owned.  These narrowly scoped callables
 // are the only way a cashier can create, resume, or discover their own attempt.
