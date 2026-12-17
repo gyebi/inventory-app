@@ -434,12 +434,7 @@ function renderSales(error = "") {
     (product) => `<option value="${product.id}" ${product.id === selectedProduct.id ? "selected" : ""}>${product.name}</option>`
   ).join("");
   if (!supportsBulkSelling(selectedProduct)) selectedSaleUnit = "base";
-  const baseUnitLabel = selectedProduct.baseUnit || "base unit";
-  const bulkUnitLabel = selectedProduct.bulkUnit || "bulk unit";
-  const {
-    availableBaseQuantity,
-    unitLabel: quantityUnitLabel
-  } = getSaleAvailabilitySummary(selectedProduct, selectedSaleUnit);
+  const { availableBaseQuantity } = getSaleAvailabilitySummary(selectedProduct, selectedSaleUnit);
   const productCards = sortProductsForPresentation(products
     .filter((product) => getCommittedBaseQuantity(product) > 0 || openingStockSetup(product.id) || isPotentialProvisionalProduct(product)))
     .map((product) => {
@@ -689,7 +684,7 @@ async function addSaleCartItem(retry = null) {
 async function initializeSelectedSalePrice() {
   const prompt = initialPricePrompt;
   const product = state.products.find((item) => item.id === prompt?.productId);
-  const raw = String(document.getElementById("initialSalePrice")?.value || "").trim();
+  const raw = String(/** @type {HTMLInputElement | null} */ (document.getElementById("initialSalePrice"))?.value || "").trim();
   const pricePesewas = Math.round(Number(raw) * 100);
   if (!prompt || !product || !Number.isSafeInteger(pricePesewas) || pricePesewas < 1 || pricePesewas !== Number(raw) * 100) {
     renderSales("Enter a valid initial selling price with no more than two decimal places.");
