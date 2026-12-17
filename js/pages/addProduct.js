@@ -1,7 +1,8 @@
 import { saveProductToCloud } from "../services/cloudProductService.js";
 import { reviewLegacyProductPackaging } from "../services/legacyPackagingReviewService.js";
 import { createAppError, ERROR_FLAGS, logAppError, toUserMessage } from "../utils/errorUtils.js";
-import { sortPresentationValues, sortProductsForPresentation } from "../utils/presentationSort.js";
+import { sortPresentationValues } from "../utils/presentationSort.js";
+import { sortProductsForPresentation } from "../utils/presentationSort.js";
 
 const CLOUD_SAVE_TIMEOUT_MS = 20000;
 
