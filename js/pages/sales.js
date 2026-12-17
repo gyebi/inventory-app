@@ -6,6 +6,7 @@ import { getUnresolvedOpeningStockCheckout } from "../services/openingStockCheck
 import { checkProvisionalOpeningStockEligibility, getUnresolvedProvisionalOpeningStockCheckout } from "../services/provisionalOpeningStockCheckoutService.js";
 import { buildCombinedReceipt, clearSavedCoordinatedBasket, discoverCoordinatedBaskets, getSavedCoordinatedBasket, quoteBasketCheckout, quoteCoordinatedBasket, submitCoordinatedBasket } from "../services/basketCoordinatorService.js";
 import { getUnresolvedLegacyCheckout, submitLegacyCheckout } from "../services/legacyCheckoutService.js";
+import { checkLegacyPosPrice, initializeLegacyProductPrice } from "../services/legacyPriceInitializationService.js";
 import { logAppError, toUserMessage } from "../utils/errorUtils.js";
 import { hasPermission } from "../services/authService.js";
 import { fetchPrinterBridgeStatus } from "../services/printerBridgeService.js";
@@ -30,6 +31,8 @@ let productSearchOpen = true;
 let salesNotice = "";
 let requestedSalesFocus = "";
 let coordinatedRecoveryDiscoveryStarted = false;
+let initialPricePrompt = null;
+let initialPriceSaving = false;
 
 function captureSalesFocus() {
   const active = document.activeElement;
@@ -52,11 +55,10 @@ function openingStockSetup(productId) {
 function supportsBulkSelling(product) {
   const opening = openingStockSetup(product?.id);
   const source = opening || product || {};
-  // A missing flag is a legacy bulk-capable record. Only an explicit false
-  // removes the bulk option for newly approved individual-only products.
+  // Packaging makes Bulk selectable; an approved Bulk price is checked by the
+  // server before the line can enter the cart.
   return source.bulkEnabled !== false && Boolean(source.bulkUnit) &&
-    Number(source.unitsPerBulk) >= 1 &&
-    Number(opening ? source.bulkPricePesewas : (source.bulkSellingPricePesewas ?? source.bulkSellingPrice)) > 0;
+    Number(source.unitsPerBulk) >= 1;
 }
 
 function isPotentialProvisionalProduct(product) {
@@ -218,6 +220,10 @@ function getProductUnitLabel(product, saleUnit = "bulk") {
     : (opening?.bulkUnit || product.bulkUnit || "bulk unit");
 }
 
+function getSaleUnitDisplayLabel(product, saleUnit = "base") {
+  return `${saleUnit === "bulk" ? "Bulk" : "Single"} (${getProductUnitLabel(product, saleUnit)})`;
+}
+
 function getSaleUnitPrice(product, saleUnit = "bulk") {
   if (!product) {
     return 0;
@@ -244,17 +250,9 @@ function getSaleUnitPrice(product, saleUnit = "bulk") {
   const opening = openingStockSetup(product.id);
   if (opening) return Number(saleUnit === "base" ? opening.basePricePesewas : opening.bulkPricePesewas) / 100;
 
-  const resolveCurrentSellingPrice = window.app?.resolveCurrentSellingPrice;
-
-  if (typeof resolveCurrentSellingPrice === "function") {
-    return Number(resolveCurrentSellingPrice(product, saleUnit) || 0);
-  }
-
-  if (saleUnit === "base") {
-    return Number(product.sellingPrice || 0);
-  }
-
-  return Number(product.bulkSellingPrice ?? ((product.sellingPrice || 0) * (product.unitsPerBulk || 1)));
+  // Never offer a receipt price, a derived price, or the sibling unit's price
+  // as a sellable POS amount. Checkout uses the same explicit-price rule.
+  return Number(saleUnit === "base" ? product.sellingPrice || 0 : product.bulkSellingPrice || 0);
 }
 
 function toBaseQuantity(product, quantity, saleUnit = "bulk") {
@@ -308,6 +306,33 @@ function getSaleAvailabilitySummary(product, saleUnit = "bulk") {
   };
 }
 
+function renderSaleEntry(product, unresolvedCheckout) {
+  const prompt = initialPricePrompt?.productId === product.id && initialPricePrompt.saleUnit === selectedSaleUnit ? initialPricePrompt : null;
+  const baseUnitLabel = product.baseUnit || "base unit";
+  const bulkUnitLabel = product.bulkUnit || "bulk unit";
+  if (prompt) {
+    const selectedLabel = getSaleUnitDisplayLabel(product, prompt.saleUnit);
+    if (!prompt.mayInitialize) return `<div class="message error"><strong>${escapeHtml(selectedLabel)} has no approved selling price.</strong><br>Ask an active Admin to initialize this missing price. Existing prices must be changed in Price Changes.</div>`;
+    return `<div class="message error"><strong>${escapeHtml(selectedLabel)} has no approved selling price.</strong><br>Set the first approved price before adding this same line to the basket. The other unit is unchanged.</div>
+      <div class="form-row"><label for="initialSalePrice">Initial ${escapeHtml(selectedLabel)} selling price (GH₵)</label><input id="initialSalePrice" class="number-field" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00" ${initialPriceSaving ? "disabled" : ""}></div>
+      <button class="sale-add-button" type="button" onclick="initializeSelectedSalePrice()" ${unresolvedCheckout || initialPriceSaving ? "disabled" : ""}>${initialPriceSaving ? "Approving…" : `Approve ${escapeHtml(prompt.saleUnit === "bulk" ? "Bulk" : "Single")} price & add to cart`}</button>
+      <p class="field-hint">This is an Admin-only first-price approval with an audit record. Use Price Changes for an approved price.</p>`;
+  }
+  return `<div class="form-row">
+      <label for="saleUnit">Sale unit</label>
+      <select id="saleUnit" onchange="updateSalePreview()">
+        ${supportsBulkSelling(product) ? `<option value="bulk" ${selectedSaleUnit === "bulk" ? "selected" : ""}>Bulk (${bulkUnitLabel})</option>` : ""}
+        <option value="base" ${selectedSaleUnit === "base" ? "selected" : ""}>Single (${baseUnitLabel})</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label for="qty">Quantity (${getSaleUnitDisplayLabel(product, selectedSaleUnit)})</label>
+      <input id="qty" class="number-field" type="number" inputmode="numeric" min="1" step="1" enterkeyhint="done">
+    </div>
+    <p class="field-hint">${state.settings?.tax?.pricingBasis === "inclusive" ? "Tax inclusive: the entered unit price already includes applicable taxes." : "Tax exclusive: applicable taxes are added to the entered unit price at checkout."}</p>
+    <button class="sale-add-button" type="button" onclick="addSaleCartItem()" ${unresolvedCheckout ? "disabled" : ""}>Add to cart</button>`;
+}
+
 function getCartTotal() {
   return saleCart.reduce((sum, item) => {
     if (item.provisionalOpeningStock) return sum + (Number(item.provisionalDetails?.unitPricePesewas || 0) / 100 * item.quantity);
@@ -325,7 +350,7 @@ function renderCartItems() {
 
   return saleCart.map((item, index) => {
     const product = state.products.find((candidate) => candidate.id === item.productId);
-    const unitLabel = item.provisionalOpeningStock ? (item.provisionalDetails.saleUnit === "bulk" ? item.provisionalDetails.bulkUnit : item.provisionalDetails.baseUnit) : getProductUnitLabel(product, item.saleUnit);
+    const unitLabel = item.provisionalOpeningStock ? (item.provisionalDetails.saleUnit === "bulk" ? item.provisionalDetails.bulkUnit : item.provisionalDetails.baseUnit) : getSaleUnitDisplayLabel(product, item.saleUnit);
     const unitPrice = item.provisionalOpeningStock ? Number(item.provisionalDetails.unitPricePesewas) / 100 : getSaleUnitPrice(product, item.saleUnit);
     const itemTotal = unitPrice * item.quantity;
 
@@ -420,7 +445,7 @@ function renderSales(error = "") {
     .map((product) => {
       const price = getSaleUnitPrice(product, selectedSaleUnit);
       const isSelected = product.id === selectedProduct.id;
-    return `<button type="button" class="sale-product-card ${isSelected ? "is-selected" : ""}" data-sale-product-search="${escapeHtml(`${product.name} ${product.category || ""}`.toLowerCase())}" onclick="selectSaleProduct('${product.id}')"><strong>${escapeHtml(product.name)}</strong><small>${escapeHtml(product.category || getProductUnitLabel(product, selectedSaleUnit))}</small><b>${app.formatReceiptCurrency(price)}</b></button>`;
+    return `<button type="button" class="sale-product-card ${isSelected ? "is-selected" : ""}" data-sale-product-search="${escapeHtml(`${product.name} ${product.category || ""}`.toLowerCase())}" onclick="selectSaleProduct('${product.id}')"><strong>${escapeHtml(product.name)}</strong><small>${escapeHtml(product.category || getSaleUnitDisplayLabel(product, selectedSaleUnit))}</small><b>${price > 0 ? app.formatReceiptCurrency(price) : "Price required"}</b></button>`;
     }).join("");
   const localPrinter = localStorage.getItem("receiptPrinterType") === "mpt58";
   const canManagePrinter = hasPermission("manage_settings");
@@ -469,22 +494,7 @@ function renderSales(error = "") {
           <select id="productIndex" onchange="selectSaleProduct(this.value)">${options}</select>
         </div>
 
-        ${isPotentialProvisionalProduct(selectedProduct) && !openingStockSetup(selectedProduct.id) ? renderProvisionalEntry(selectedProduct, unresolvedCheckout) : `<div class="form-row">
-          <label for="saleUnit">Unit Type</label>
-          <select id="saleUnit" onchange="updateSalePreview()">
-            ${supportsBulkSelling(selectedProduct) ? `<option value="bulk" ${selectedSaleUnit === "bulk" ? "selected" : ""}>Bulk Unit (${bulkUnitLabel})</option>` : ""}
-            <option value="base" ${selectedSaleUnit === "base" ? "selected" : ""}>Base Unit (${baseUnitLabel})</option>
-          </select>
-        </div>
-
-        <div class="form-row">
-          <label for="qty">Quantity (${quantityUnitLabel})</label>
-          <input id="qty" class="number-field" type="number" inputmode="numeric" min="1" step="1" enterkeyhint="done">
-        </div>
-
-        <p class="field-hint">${state.settings?.tax?.pricingBasis === "inclusive" ? "Tax inclusive: the entered unit price already includes applicable taxes." : "Tax exclusive: applicable taxes are added to the entered unit price at checkout."}</p>
-
-        <button class="sale-add-button" type="button" onclick="addSaleCartItem()" ${unresolvedCheckout ? "disabled" : ""}>Add to cart</button>`}
+        ${isPotentialProvisionalProduct(selectedProduct) && !openingStockSetup(selectedProduct.id) ? renderProvisionalEntry(selectedProduct, unresolvedCheckout) : renderSaleEntry(selectedProduct, unresolvedCheckout)}
       </div>
 
       <div class="sale-cart">
@@ -570,6 +580,7 @@ function updateSalePreview() {
 
   selectedProductId = product.id;
   selectedSaleUnit = saleUnit === "bulk" && !supportsBulkSelling(product) ? "base" : saleUnit;
+  if (initialPricePrompt && (initialPricePrompt.productId !== product.id || initialPricePrompt.saleUnit !== selectedSaleUnit)) initialPricePrompt = null;
   if (isPotentialProvisionalProduct(product) && !openingStockSetup(product.id) && provisionalEligibility.productId !== product.id) {
     provisionalDraft = {};
     void loadProvisionalEligibility(product.id);
@@ -579,10 +590,10 @@ function updateSalePreview() {
     availableBaseQuantity,
     unitLabel
   } = getSaleAvailabilitySummary(product, saleUnit);
-  quantityLabel.textContent = `Quantity (${getProductUnitLabel(product, saleUnit)})`;
+  quantityLabel.textContent = `Quantity (${getSaleUnitDisplayLabel(product, saleUnit)})`;
   unitSelect.innerHTML = `
-    ${supportsBulkSelling(product) ? `<option value="bulk" ${selectedSaleUnit === "bulk" ? "selected" : ""}>Bulk Unit (${product.bulkUnit || "bulk unit"})</option>` : ""}
-    <option value="base" ${selectedSaleUnit === "base" ? "selected" : ""}>Base Unit (${product.baseUnit || "base unit"})</option>
+    ${supportsBulkSelling(product) ? `<option value="bulk" ${selectedSaleUnit === "bulk" ? "selected" : ""}>Bulk (${product.bulkUnit || "bulk unit"})</option>` : ""}
+    <option value="base" ${selectedSaleUnit === "base" ? "selected" : ""}>Single (${product.baseUnit || "base unit"})</option>
   `;
 
   summary.innerHTML = `
@@ -592,13 +603,13 @@ function updateSalePreview() {
   `;
 }
 
-function addSaleCartItem() {
+async function addSaleCartItem(retry = null) {
   ensureStockState();
   if (basketIsLocked()) return;
 
-  const productId = document.getElementById("productIndex")?.value;
-  const saleUnit = document.getElementById("saleUnit")?.value || "base";
-  const quantity = Number(document.getElementById("qty")?.value);
+  const productId = retry?.productId || document.getElementById("productIndex")?.value;
+  const saleUnit = retry?.saleUnit || document.getElementById("saleUnit")?.value || "base";
+  const quantity = Number(retry?.quantity ?? document.getElementById("qty")?.value);
   const product = state.products.find((item) => item.id === productId);
 
   if (!product) {
@@ -622,6 +633,26 @@ function addSaleCartItem() {
 
   selectedProductId = productId;
   selectedSaleUnit = saleUnit;
+
+  if (Number(product.inventorySchemaVersion) !== 2 && !openingStockSetup(productId)) {
+    try {
+      const priceCheck = await checkLegacyPosPrice({ productId, saleUnit, quantity });
+      if (priceCheck?.status === "missing_price") {
+        initialPricePrompt = { productId, saleUnit, quantity, mayInitialize: priceCheck.mayInitialize === true,
+          expectedSetup: priceCheck.expectedSetup, expectedQuantity: priceCheck.expectedQuantity };
+        renderSales(`${getSaleUnitDisplayLabel(product, saleUnit)} needs an approved initial price before it can be added.`);
+        return;
+      }
+      if (priceCheck?.status !== "approved") {
+        renderSales("This product must use its current server-approved checkout path. Refresh inventory and try again.");
+        return;
+      }
+    } catch (error) {
+      renderSales(toUserMessage(error, "Unable to confirm the approved price before adding this product."));
+      return;
+    }
+  }
+  initialPricePrompt = null;
 
   const requestedBaseQuantity = toBaseQuantity(product, quantity, saleUnit);
   const existingCartItem = saleCart.find((item) => item.productId === productId && item.saleUnit === saleUnit);
@@ -652,6 +683,33 @@ function addSaleCartItem() {
   const quantityInput = document.getElementById("qty");
   if (quantityInput) {
     quantityInput.value = "";
+  }
+}
+
+async function initializeSelectedSalePrice() {
+  const prompt = initialPricePrompt;
+  const product = state.products.find((item) => item.id === prompt?.productId);
+  const raw = String(document.getElementById("initialSalePrice")?.value || "").trim();
+  const pricePesewas = Math.round(Number(raw) * 100);
+  if (!prompt || !product || !Number.isSafeInteger(pricePesewas) || pricePesewas < 1 || pricePesewas !== Number(raw) * 100) {
+    renderSales("Enter a valid initial selling price with no more than two decimal places.");
+    return;
+  }
+  try {
+    initialPriceSaving = true;
+    renderSales();
+    const initialized = await initializeLegacyProductPrice({ productId: prompt.productId, saleUnit: prompt.saleUnit,
+      expectedSetup: prompt.expectedSetup, expectedQuantity: prompt.expectedQuantity, pricePesewas,
+      notes: `POS first-price approval for ${prompt.saleUnit === "bulk" ? "Bulk" : "Single"} unit before cart entry.` });
+    Object.assign(product, initialized.product || {});
+    initialPricePrompt = null;
+    salesNotice = `${getSaleUnitDisplayLabel(product, prompt.saleUnit)} price approved (audit ${initialized.auditId}). Reviewing the same line again before it enters the cart.`;
+    await addSaleCartItem({ productId: prompt.productId, saleUnit: prompt.saleUnit, quantity: prompt.quantity });
+  } catch (error) {
+    renderSales(toUserMessage(error, "Unable to approve the initial selling price. No cart line was added."));
+  } finally {
+    initialPriceSaving = false;
+    if (initialPricePrompt && app.getCurrentPage?.() === "sales") renderSales();
   }
 }
 
@@ -686,6 +744,7 @@ function adjustSaleCartItem(index, change) {
 function selectSaleProduct(productId) {
   if (!state.products.some((product) => product.id === productId)) return;
   selectedProductId = productId;
+  initialPricePrompt = null;
   provisionalDraft = {};
   productSearchOpen = false;
   salesNotice = "";
@@ -856,6 +915,7 @@ const globalWindow = /** @type {any} */ (window);
 globalWindow.renderSales = renderSales;
 globalWindow.updateSalePreview = updateSalePreview;
 globalWindow.addSaleCartItem = addSaleCartItem;
+globalWindow.initializeSelectedSalePrice = initializeSelectedSalePrice;
 globalWindow.removeSaleCartItem = removeSaleCartItem;
 globalWindow.adjustSaleCartItem = adjustSaleCartItem;
 globalWindow.selectSaleProduct = selectSaleProduct;

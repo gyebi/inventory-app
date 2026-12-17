@@ -5,6 +5,7 @@
 // and cost model, but gives a coordinator an idempotent, server-owned write.
 const crypto = require("node:crypto");
 const { createSaleTaxHelpers } = require("./saleTaxHelpers");
+const { approvedLegacyUnitPricePesewas } = require("./legacyPriceRules");
 
 function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = () => new Date() }) {
   const fail = (code, message) => { throw new HttpsError(code, message); };
@@ -92,9 +93,8 @@ function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = 
       const entry = products.get(line.productId); const { product } = entry;
       if (line.unit === "bulk" && product.bulkEnabled === false) fail("failed-precondition", "This product is approved for individual-unit sales only.");
       const unitsPerBulk = Number.isSafeInteger(product.unitsPerBulk) && product.unitsPerBulk > 0 ? product.unitsPerBulk : 1;
-      const price = line.unit === "base" ? Number(product.sellingPrice) : Number(product.bulkSellingPrice ?? (Number(product.sellingPrice) * unitsPerBulk));
-      if (!Number.isFinite(price) || price <= 0) fail("failed-precondition", "A current approved selling price is required before checkout.");
-      const unitPricePesewas = Math.round(price * 100);
+      const unitPricePesewas = approvedLegacyUnitPricePesewas(product, line.unit);
+      if (!unitPricePesewas) fail("failed-precondition", `A current approved ${line.unit === "base" ? "Single" : "Bulk"} selling price is required before checkout.`);
       const baseQuantity = line.unit === "bulk" ? line.quantity * unitsPerBulk : line.quantity;
       const unitCost = line.unit === "base" ? Number(product.costPrice || 0) : Number(product.bulkCostPrice ?? (Number(product.costPrice || 0) * unitsPerBulk));
       const lineTotalPesewas = unitPricePesewas * line.quantity;

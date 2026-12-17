@@ -11,6 +11,7 @@ const { createSecureReceivingService } = require("./services/secureReceivingServ
 const { createLegacyStocktakingService } = require("./services/legacyStocktakingService");
 const { createOpeningStockService } = require("./services/openingStockService");
 const { createPriceChangeService } = require("./services/priceChangeService");
+const { createLegacyPriceInitializationService } = require("./services/legacyPriceInitializationService");
 const { createCoordinatedLegacySaleService } = require("./services/coordinatedLegacySaleService");
 const { createBasketCoordinatorService } = require("./services/basketCoordinatorService");
 
@@ -26,6 +27,7 @@ const secureReceivingService = createSecureReceivingService({ db, FieldValue, Ht
 const legacyStocktakingService = createLegacyStocktakingService({ db, FieldValue, HttpsError });
 const openingStockService = createOpeningStockService({ db, FieldValue, HttpsError });
 const priceChangeService = createPriceChangeService({ db, FieldValue, HttpsError });
+const legacyPriceInitializationService = createLegacyPriceInitializationService({ db, FieldValue, HttpsError });
 const coordinatedLegacySaleService = createCoordinatedLegacySaleService({ db, FieldValue, HttpsError });
 const basketCoordinatorService = createBasketCoordinatorService({
   db, FieldValue, HttpsError, legacyService: coordinatedLegacySaleService,
@@ -472,6 +474,14 @@ exports.quoteBasketCheckout = onCall(
 exports.submitLegacySale = onCall(
   { cors: ALLOWED_ORIGINS },
   async (request) => coordinatedLegacySaleService.submitLegacySale(request)
+);
+exports.checkLegacyPosPrice = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => legacyPriceInitializationService.checkLegacyPosPrice(request)
+);
+exports.initializeLegacyProductPrice = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => legacyPriceInitializationService.initializeLegacyProductPrice(request)
 );
 // Coordinator documents are server-owned.  These narrowly scoped callables
 // are the only way a cashier can create, resume, or discover their own attempt.
