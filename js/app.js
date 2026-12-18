@@ -18,6 +18,7 @@ import {
   fetchStockAdjustmentsFromCloud,
   fetchOpeningStockProductsFromCloud,
   fetchOpeningStockBalancesFromCloud,
+  fetchOpeningStockReceiptRequestsFromCloud,
   fetchWeeklyStocktakingSettingsFromCloud,
   fetchStockBatchesFromCloud,
   fetchStockReceiptsFromCloud
@@ -35,6 +36,7 @@ import {
   listenToOpeningStockProducts,
   listenToProvisionalOpeningStockProducts,
   listenToOpeningStockBalances,
+  listenToOpeningStockReceiptRequests,
   listenToStocktakeSessions,
   listenToWeeklyStocktakingSettings,
   listenToStockBatches,
@@ -90,6 +92,7 @@ const defaultState = {
   openingStockProducts: [],
   provisionalOpeningStockProducts: [],
   openingStockBalances: [],
+  openingStockReceiptRequests: [],
   stocktakeSessions: [],
   weeklyStocktakingSettings: null,
   priceChanges: [],
@@ -125,6 +128,7 @@ let stopStockAdjustmentsListener = null;
 let stopOpeningStockProductsListener = null;
 let stopProvisionalOpeningStockProductsListener = null;
 let stopOpeningStockBalancesListener = null;
+let stopOpeningStockReceiptRequestsListener = null;
 let stopStocktakeSessionsListener = null;
 let stopWeeklyStocktakingSettingsListener = null;
 let stopUsersListener = null;
@@ -667,6 +671,10 @@ function replaceOpeningStockBalances(balances = []) {
   rebuildStockFromCloudReceipts();
   saveState();
 }
+function replaceOpeningStockReceiptRequests(requests = []) {
+  state.openingStockReceiptRequests = Array.isArray(requests) ? requests : [];
+  saveState();
+}
 
 function replaceStocktakeSessions(sessions = []) {
   state.stocktakeSessions = Array.isArray(sessions) ? sessions : [];
@@ -764,6 +772,10 @@ function stopCloudListeners() {
     stopOpeningStockBalancesListener();
     stopOpeningStockBalancesListener = null;
   }
+  if (stopOpeningStockReceiptRequestsListener) {
+    stopOpeningStockReceiptRequestsListener();
+    stopOpeningStockReceiptRequestsListener = null;
+  }
 
   if (stopStocktakeSessionsListener) {
     stopStocktakeSessionsListener();
@@ -800,6 +812,7 @@ async function startCloudProductSync({ forceReplaceProducts = false } = {}) {
     "Stock adjustment",
     "Opening-stock setup",
     "Opening-stock balance",
+    "Opening-stock delivery",
     "Stocktake session",
     "Stocktaking schedule",
     ...(canSyncAllUsers() ? ["User"] : []),
@@ -814,7 +827,7 @@ async function startCloudProductSync({ forceReplaceProducts = false } = {}) {
 
   const syncUsers = canSyncAllUsers();
 
-  const [cloudProducts, cloudPriceChanges, cloudReceipts, cloudSales, cloudAdjustments, cloudOpeningStockProducts, cloudOpeningStockBalances, cloudWeeklyStocktakingSettings, cloudStockBatches, cloudUsers, cloudSuppliers, cloudSupplierPayments] = await Promise.all([
+  const [cloudProducts, cloudPriceChanges, cloudReceipts, cloudSales, cloudAdjustments, cloudOpeningStockProducts, cloudOpeningStockBalances, cloudOpeningStockReceiptRequests, cloudWeeklyStocktakingSettings, cloudStockBatches, cloudUsers, cloudSuppliers, cloudSupplierPayments] = await Promise.all([
     fetchProductsFromCloud(),
     fetchPriceChangesFromCloud(),
     fetchStockReceiptsFromCloud(),
@@ -822,6 +835,7 @@ async function startCloudProductSync({ forceReplaceProducts = false } = {}) {
     fetchStockAdjustmentsFromCloud(),
     fetchOpeningStockProductsFromCloud(),
     fetchOpeningStockBalancesFromCloud(),
+    fetchOpeningStockReceiptRequestsFromCloud(),
     fetchWeeklyStocktakingSettingsFromCloud(),
     fetchStockBatchesFromCloud(),
     syncUsers ? fetchUsersFromCloud() : Promise.resolve([]),
@@ -839,6 +853,7 @@ async function startCloudProductSync({ forceReplaceProducts = false } = {}) {
   replaceStockAdjustments(cloudAdjustments);
   replaceOpeningStockProducts(cloudOpeningStockProducts);
   replaceOpeningStockBalances(cloudOpeningStockBalances);
+  replaceOpeningStockReceiptRequests(cloudOpeningStockReceiptRequests);
   replaceWeeklyStocktakingSettings(cloudWeeklyStocktakingSettings);
   replaceAuthoritativeStockBatches(cloudStockBatches);
   if (syncUsers) {
@@ -939,6 +954,10 @@ async function startCloudProductSync({ forceReplaceProducts = false } = {}) {
       markCloudUpdated("Opening-stock balance synced", { listenerName: "Opening-stock balance", fromCache: metadata.fromCache });
     },
     (error) => handleCloudListenerError("Opening-stock balance", error)
+  );
+  stopOpeningStockReceiptRequestsListener = listenToOpeningStockReceiptRequests(
+    (requests, metadata) => { replaceOpeningStockReceiptRequests(requests); markCloudUpdated("Opening-stock deliveries synced", { listenerName: "Opening-stock delivery", fromCache: metadata.fromCache }); },
+    (error) => handleCloudListenerError("Opening-stock delivery", error)
   );
 
   stopStocktakeSessionsListener = listenToStocktakeSessions(

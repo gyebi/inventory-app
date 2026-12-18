@@ -973,7 +973,8 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       const setup = setupDoc.exists ? setupDoc.data() : null;
       if (!profile || profile.role !== "admin" || profile.active === false || profile.isActive === false) fail("permission-denied", "Only an active Admin can start an opening-stock count.");
       if (modeDoc.exists && modeDoc.data().enabled === true) fail("failed-precondition", "Opening-stock counting is unavailable in secure inventory mode.");
-      if (!product || !setup || Number(product.inventorySchemaVersion) === 2 || setup.status !== "unverified" || setup.revision !== input.expectedRevision || !Number.isSafeInteger(product.quantity) || product.quantity !== 0 || Number(product.sellableQuantity || 0) !== 0) fail("failed-precondition", "Reload the eligible product before starting its opening-stock count.");
+      if (!product || !setup || Number(product.inventorySchemaVersion) === 2 || setup.status !== "unverified" || setup.revision !== input.expectedRevision) fail("failed-precondition", "Reload the eligible product before starting its opening-stock count.");
+      if (!Number.isSafeInteger(product.quantity) || product.quantity !== 0 || Number(product.sellableQuantity || 0) !== 0) fail("failed-precondition", "Recorded stock needs reconciliation before physical count can begin.");
       if (countDoc.exists && countDoc.data()?.status === "counting") fail("failed-precondition", "An opening-stock count is already active for this product.");
       const startedBy = actor(profile, uid);
       const count = { productId: input.productId, status: "counting", setupRevision: setup.revision, baseUnit: setup.baseUnit, bulkEnabled: setupBulkEnabled(setup), bulkUnit: setup.bulkUnit, unitsPerBulk: setup.unitsPerBulk, startedBy, startedAt: new Date().toISOString(), revision: 1 };
@@ -1022,6 +1023,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       transaction.set(balanceDoc.ref, { ...balance, serverConfirmedAt: FieldValue.serverTimestamp() });
       transaction.update(productDoc.ref, {
         quantity: totalBaseQuantity,
+        baseUnit: approved.baseUnit,
         sellingPrice: approved.basePricePesewas / 100,
         bulkEnabled: approved.bulkEnabled,
         bulkSellingPrice: approved.bulkEnabled ? approved.bulkPricePesewas / 100 : null,
@@ -1293,8 +1295,75 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     });
   }
 
+  function receiptText(value, field, { required = true, max = 240 } = {}) {
+    const result = String(value ?? "").trim();
+    if (required && !result) fail("invalid-argument", `${field} is required.`);
+    if (result.length > max || /[\x00-\x1f\x7f]/.test(result)) fail("invalid-argument", `${field} is invalid.`);
+    return result;
+  }
+
+  function receiptInput(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).some((key) => !["idempotencyKey", "productId", "bulkQuantity", "looseBaseQuantity", "supplier", "invoiceNumber", "purchaseDate", "paymentStatus", "dueDate", "notes", "receivedBy", "totalPurchaseCostPesewas", "additionalExpensesPesewas", "expiryDate"].includes(key))) fail("invalid-argument", "Invalid opening-stock delivery request.");
+    const bulkQuantity = boundedInteger(data.bulkQuantity, "Bulk quantity", 0, 1000000000);
+    const looseBaseQuantity = boundedInteger(data.looseBaseQuantity, "Loose base quantity", 0, 1000000000);
+    if (!bulkQuantity && !looseBaseQuantity) fail("invalid-argument", "Enter a positive delivery quantity.");
+    return {
+      idempotencyKey: requestKey(data.idempotencyKey), productId: productId(data.productId), bulkQuantity, looseBaseQuantity,
+      supplier: receiptText(data.supplier, "Supplier"), invoiceNumber: receiptText(data.invoiceNumber, "Invoice number"),
+      purchaseDate: receiptText(data.purchaseDate, "Purchase date", { max: 40 }), paymentStatus: receiptText(data.paymentStatus, "Payment status", { max: 80 }),
+      dueDate: receiptText(data.dueDate, "Due date", { required: false, max: 40 }), notes: receiptText(data.notes, "Notes", { required: false, max: 4000 }),
+      receivedBy: receiptText(data.receivedBy, "Received by"), totalPurchaseCostPesewas: boundedInteger(data.totalPurchaseCostPesewas, "Purchase cost", 0, 1000000000000),
+      additionalExpensesPesewas: boundedInteger(data.additionalExpensesPesewas || 0, "Additional expenses", 0, 1000000000000),
+      expiryDate: receiptText(data.expiryDate, "Expiry date", { required: false, max: 40 })
+    };
+  }
+
+  async function submitVerifiedReceipt(request) {
+    const uid = request.auth?.uid; if (!uid) fail("unauthenticated", "Sign in before recording a delivery.");
+    const input = receiptInput(request.data); const requestHash = hash(`${uid}\u0000${input.idempotencyKey}`); const ref = db.collection("openingStockReceiptRequests").doc(requestHash);
+    return db.runTransaction(async (transaction) => {
+      const [profileDoc, productDoc, setupDoc, balanceDoc, existing] = await Promise.all([transaction.get(db.collection("users").doc(uid)), transaction.get(db.collection("products").doc(input.productId)), transaction.get(db.collection("openingStockProducts").doc(input.productId)), transaction.get(db.collection("openingStockBalances").doc(input.productId)), transaction.get(ref)]);
+      const profile = profileDoc.exists ? profileDoc.data() : null;
+      if (!profile || !["admin", "manager", "storekeeper"].includes(profile.role) || profile.active === false || profile.isActive === false) fail("permission-denied", "Only active stock staff can record a delivery.");
+      if (existing.exists) { const saved = existing.data() || {}; if (saved.uid !== uid || saved.inputFingerprint !== hash(JSON.stringify(input))) fail("already-exists", "This delivery key was already used with different details."); return { committed: true, receipt: saved }; }
+      const product = productDoc.exists ? productDoc.data() : null; const setup = setupDoc.exists ? setupDoc.data() : null;
+      if (!product || !setup || setup.status !== "verified" || !balanceDoc.exists) fail("failed-precondition", "Confirm opening stock first, then record this delivery from Receive Stock.");
+      if (!setupBulkEnabled(setup) && input.bulkQuantity) fail("failed-precondition", "This verified product accepts individual-unit deliveries only.");
+      const baseQuantity = safeAdd(safeMultiply(input.bulkQuantity, setupBulkEnabled(setup) ? setup.unitsPerBulk : 0, "Delivery quantity"), input.looseBaseQuantity, "Delivery quantity");
+      const receipt = { id: `OSR-${requestHash.slice(0, 24)}`, requestId: requestHash, uid, inputFingerprint: hash(JSON.stringify(input)), status: "pending", revision: 1, productId: input.productId, productName: String(product.name || input.productId), batchId: `ORB-${requestHash.slice(0, 24)}`, baseUnit: setup.baseUnit, bulkEnabled: setupBulkEnabled(setup), bulkUnit: setupBulkEnabled(setup) ? setup.bulkUnit : null, unitsPerBulk: setup.unitsPerBulk, bulkQuantityReceived: input.bulkQuantity, looseBaseQuantityReceived: input.looseBaseQuantity, quantityReceived: baseQuantity, baseUnitsReceived: baseQuantity, totalPurchaseCost: input.totalPurchaseCostPesewas / 100, additionalExpenses: input.additionalExpensesPesewas / 100, totalLandedCost: (input.totalPurchaseCostPesewas + input.additionalExpensesPesewas) / 100, unitCost: (input.totalPurchaseCostPesewas + input.additionalExpensesPesewas) / 100 / baseQuantity, receivedQuantityBreakdown: { bulkQuantity: input.bulkQuantity, looseBaseQuantity: input.looseBaseQuantity, baseQuantity }, createdBy: actor(profile, uid), createdAt: new Date().toISOString() };
+      transaction.set(ref, { ...receipt, serverCreatedAt: FieldValue.serverTimestamp() });
+      return { committed: true, receipt };
+    });
+  }
+
+  async function approveVerifiedReceipt(request) {
+    const uid = request.auth?.uid; if (!uid) fail("unauthenticated", "Sign in before approving a delivery.");
+    const data = request.data;
+    if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).some((key) => !["receiptId", "expectedRevision"].includes(key))) fail("invalid-argument", "Invalid delivery approval request.");
+    const receiptId = receiptText(data.receiptId, "Receipt ID", { max: 128 }); const expectedRevision = boundedInteger(data.expectedRevision, "Revision", 1, 1000000000);
+    return db.runTransaction(async (transaction) => {
+      const receiptRef = db.collection("openingStockReceiptRequests").doc(receiptId); const receiptDoc = await transaction.get(receiptRef);
+      if (!receiptDoc.exists) fail("not-found", "Pending delivery not found."); const receipt = receiptDoc.data() || {};
+      const [profileDoc, productDoc, setupDoc, balanceDoc] = await Promise.all([transaction.get(db.collection("users").doc(uid)), transaction.get(db.collection("products").doc(receipt.productId)), transaction.get(db.collection("openingStockProducts").doc(receipt.productId)), transaction.get(db.collection("openingStockBalances").doc(receipt.productId))]);
+      const profile = profileDoc.exists ? profileDoc.data() : null;
+      if (!profile || !["admin", "manager"].includes(profile.role) || profile.active === false || profile.isActive === false) fail("permission-denied", "Only an active Manager or Admin can approve a delivery.");
+      if (receipt.status === "approved") return { committed: true, receipt };
+      if (receipt.status !== "pending" || receipt.revision !== expectedRevision) fail("aborted", "This delivery changed. Reload before approving.");
+      const product = productDoc.exists ? productDoc.data() : null; const setup = setupDoc.exists ? setupDoc.data() : null;
+      if (!product || !setup || setup.status !== "verified" || !balanceDoc.exists) fail("failed-precondition", "Confirm opening stock first before approving this delivery.");
+      const quantity = Number(product.quantity); if (!Number.isSafeInteger(quantity) || quantity < 0) fail("failed-precondition", "Recorded stock needs reconciliation before this delivery can be approved.");
+      const approvedBy = actor(profile, uid); const approvedAt = new Date().toISOString();
+      transaction.update(productDoc.ref, { quantity: safeAdd(quantity, receipt.quantityReceived, "Recorded stock"), baseUnit: setup.baseUnit, bulkEnabled: setupBulkEnabled(setup), bulkUnit: setupBulkEnabled(setup) ? setup.bulkUnit : null, unitsPerBulk: setupBulkEnabled(setup) ? setup.unitsPerBulk : null, updatedAt: FieldValue.serverTimestamp(), updatedBy: uid });
+      transaction.set(db.collection("stockReceipts").doc(receipt.id), { ...receipt, status: "approved", approvedBy, approvedAt, openingStockReceiptApproval: true, serverApprovedAt: FieldValue.serverTimestamp() });
+      const approved = { ...receipt, status: "approved", revision: receipt.revision + 1, approvedBy, approvedAt };
+      transaction.update(receiptRef, { status: "approved", revision: approved.revision, approvedBy, approvedAt, serverApprovedAt: FieldValue.serverTimestamp() });
+      return { committed: true, receipt: approved };
+    });
+  }
+
   return { configureProduct, quoteSale, submitSale, startCount, cancelCount, confirmCount,
-    provisionalEligibility, quoteProvisionalSale, submitProvisionalSale, reviewProvisionalProduct };
+    provisionalEligibility, quoteProvisionalSale, submitProvisionalSale, reviewProvisionalProduct,
+    submitVerifiedReceipt, approveVerifiedReceipt };
 
 }
 

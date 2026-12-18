@@ -64,6 +64,21 @@ service cloud.firestore {
         get(/databases/$(database)/documents/openingStockProducts/$(productId)).data.status == "counting";
     }
 
+    // A product that has entered Opening Stock must use its server-owned
+    // workflow. In particular, a browser must never turn an unverified count
+    // into a normal receipt, nor bypass receipt approval after verification.
+    function openingStockWorkflowExists(productId) {
+      return exists(/databases/$(database)/documents/openingStockProducts/$(productId)) ||
+        (exists(/databases/$(database)/documents/provisionalOpeningStockProducts/$(productId)) &&
+          get(/databases/$(database)/documents/provisionalOpeningStockProducts/$(productId)).data.status == "needs_review");
+    }
+
+    function doesNotChangeLegacyStock() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        "quantity", "sellableQuantity", "inventorySchemaVersion"
+      ]);
+    }
+
     function doesNotChangeAuthoritativeStock() {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
         "quantity",
@@ -86,7 +101,7 @@ service cloud.firestore {
 
     function canUpdateProductStockForSale(productId) {
       return canCreateSale() &&
-        !openingCountActive(productId) &&
+        !openingStockWorkflowExists(productId) &&
         request.resource.data.diff(resource.data).affectedKeys()
           .hasOnly([
             "quantity",
@@ -105,16 +120,17 @@ service cloud.firestore {
       allow read: if signedIn();
       allow create: if !secureSalesEnabled() && canManageStock();
       allow delete: if !secureSalesEnabled() && canManageStock() && !openingCountActive(productId);
-      allow update: if (!secureSalesEnabled() && !openingCountActive(productId) && (canManageStock()
+      allow update: if (!secureSalesEnabled() && !openingCountActive(productId) &&
+        (!openingStockWorkflowExists(productId) || doesNotChangeLegacyStock()) && (canManageStock()
         || canUpdateProductStockForSale(productId)))
         || (secureSalesEnabled() && canUpdateSecureProduct());
     }
 
     match /stockReceipts/{receiptId} {
       allow read: if signedIn();
-      allow create: if !secureSalesEnabled() && canManageStock() && !openingCountActive(request.resource.data.productId);
-      allow update: if !secureSalesEnabled() && canManageStock() && !openingCountActive(resource.data.productId) && !openingCountActive(request.resource.data.productId);
-      allow delete: if !secureSalesEnabled() && canManageStock() && !openingCountActive(resource.data.productId);
+      allow create: if !secureSalesEnabled() && canManageStock() && !openingCountActive(request.resource.data.productId) && !openingStockWorkflowExists(request.resource.data.productId);
+      allow update: if !secureSalesEnabled() && canManageStock() && !openingCountActive(resource.data.productId) && !openingCountActive(request.resource.data.productId) && !openingStockWorkflowExists(resource.data.productId) && !openingStockWorkflowExists(request.resource.data.productId);
+      allow delete: if !secureSalesEnabled() && canManageStock() && !openingCountActive(resource.data.productId) && !openingStockWorkflowExists(resource.data.productId);
     }
 
     match /suppliers/{supplierId} {
@@ -161,6 +177,13 @@ service cloud.firestore {
 
     match /openingStockSaleRequests/{requestId} {
       allow read, write: if false;
+    }
+
+    // Verified-opening deliveries are created and approved by callables. The
+    // resulting historical stock receipt remains in stockReceipts.
+    match /openingStockReceiptRequests/{requestId} {
+      allow read: if hasUserProfile();
+      allow write: if false;
     }
 
     // Cashiers may read the current provisional defaults they need to submit a

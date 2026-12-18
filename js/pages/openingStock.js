@@ -3,6 +3,7 @@ import { functions } from "../firebase.js";
 import { toUserMessage } from "../utils/errorUtils.js";
 import { sortProductsForPresentation } from "../utils/presentationSort.js";
 import { hasPermission } from "../services/authService.js";
+import { approveVerifiedOpeningStockReceipt } from "../services/openingStockReceivingService.js";
 
 const app = /** @type {any} */ (window).app;
 const { renderPage, state } = app;
@@ -28,10 +29,14 @@ function renderOpeningStock(error = "") {
   const setup = product ? setupFor(product.id) : null;
   const status = setup?.status || "not enabled";
   const needsReview = (state.provisionalOpeningStockProducts || []).filter((entry) => entry.status === "needs_review");
+  const pendingDeliveries = (state.openingStockReceiptRequests || []).filter((entry) => entry.status === "pending");
+  const reconciliation = (state.openingStockProducts || []).map((entry) => ({ entry, product: state.products.find((candidate) => candidate.id === entry.productId) })).filter(({ entry, product }) => entry.status === "unverified" && Number(product?.quantity || 0) > 0);
   renderPage(`
     <div class="page-title"><h2>◉ Opening Stock</h2><p>Admin-only: enable unverified selling, then count physical stock before normal checkout begins.</p></div>
     ${error ? `<div class="message error">${escapeHtml(error)}</div>` : ""}${message ? `<div class="message success">${escapeHtml(message)}</div>` : ""}
     ${hasPermission("manage_settings") ? `<section class="panel"><h3>Needs review</h3>${needsReview.length ? needsReview.map((entry) => renderProvisionalReview(entry)).join("") : "<p class=\"field-hint\">No provisional product details are awaiting review.</p>"}</section>` : ""}
+    ${reconciliation.length ? `<section class="panel"><h3>Reconciliation required</h3>${reconciliation.map(({ entry, product }) => `<div class="message error"><strong>${escapeHtml(product?.name || entry.productId)}</strong> has recorded legacy stock (${Number(product?.quantity || 0)}) while its Opening Stock count is unverified. Reconcile it separately; no count, receipt, or sale will alter it automatically.</div>`).join("")}</section>` : ""}
+    ${hasPermission("manage_settings") && pendingDeliveries.length ? `<section class="panel"><h3>Verified delivery approvals</h3>${pendingDeliveries.map((entry) => `<div class="card"><strong>${escapeHtml(entry.productName || entry.productId)}</strong><br>${Number(entry.bulkQuantityReceived || 0)} ${escapeHtml(entry.bulkUnit || "bulk")}(s) + ${Number(entry.looseBaseQuantityReceived || 0)} ${escapeHtml(entry.baseUnit || "base unit")} = ${Number(entry.quantityReceived || 0)} ${escapeHtml(entry.baseUnit || "base unit")}<br><small>Pending approval; sellable stock is unchanged.</small><br><button type="button" onclick="approveOpeningReceipt('${escapeHtml(entry.requestId || entry.id)}', ${Number(entry.revision)})">Approve delivery</button></div>`).join("")}</section>` : ""}
     ${product ? `<div class="form-column panel">
       <div class="form-row"><label for="openingProduct">Eligible zero-stock legacy product</label><select id="openingProduct" onchange="selectOpeningProduct(this.value)">${products.map((entry) => `<option value="${escapeHtml(entry.id)}" ${entry.id === product.id ? "selected" : ""}>${escapeHtml(entry.name)}</option>`).join("")}</select></div>
       <p class="field-hint">Status: <strong>${escapeHtml(status)}</strong>. v2 products and products with recorded stock are deliberately excluded.</p>
@@ -259,6 +264,15 @@ async function approveReview(productId, expectedRevision) {
     renderOpeningStock();
   }
 }
+async function approveOpeningReceipt(receiptId, expectedRevision) {
+  try {
+    await approveVerifiedOpeningStockReceipt({ receiptId, expectedRevision });
+    message = "Delivery approved. Verified stock was increased once.";
+    renderOpeningStock();
+  } catch (error) {
+    renderOpeningStock(toUserMessage(error, "Unable to approve the delivery."));
+  }
+}
 function escapeHtml(value) { return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }
 
 const globalWindow = /** @type {any} */ (window);
@@ -272,3 +286,4 @@ globalWindow.toggleReviewBulk = toggleReviewBulk;
 globalWindow.updateReviewLabels = updateReviewLabels;
 globalWindow.saveReviewDraft = saveReviewDraft;
 globalWindow.approveReview = approveReview;
+globalWindow.approveOpeningReceipt = approveOpeningReceipt;
