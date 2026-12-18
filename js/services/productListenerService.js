@@ -59,6 +59,12 @@ export function listenToOpeningStockBalances(onChange, onError) {
   }, onError);
 }
 
+export function listenToOpeningStockReceiptRequests(onChange, onError) {
+  return onSnapshot(query(collection(db, "openingStockReceiptRequests"), limit(500)), { includeMetadataChanges: true }, (snapshot) => {
+    onChange(snapshot.docs.map((entry) => ({ id: entry.id, ...entry.data() })), { fromCache: snapshot.metadata.fromCache, hasPendingWrites: snapshot.metadata.hasPendingWrites });
+  }, onError);
+}
+
 export function listenToStocktakeSessions(onChange, onError) {
   return listenToCollection("stocktakeSessions", onChange, onError);
 }

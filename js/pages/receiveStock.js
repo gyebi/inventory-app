@@ -1,4 +1,5 @@
 import { receivePurchaseInCloudTransaction } from "../services/cloudProductService.js";
+import { submitVerifiedOpeningStockReceipt } from "../services/openingStockReceivingService.js";
 import { isSecureSalesEnabled } from "../services/secureCheckoutService.js";
 import { getUnresolvedSecureReceive, submitSecureReceive } from "../services/secureReceivingService.js";
 import { parsePesewas, purchaseFromSecureReceiveAttempt } from "../services/secureReceivingCore.js";
@@ -11,6 +12,9 @@ const CLOUD_SAVE_TIMEOUT_MS = 12000;
 let receiveSubmissionInFlight = false;
 let secureMode = { status: "loading", enabled: null };
 let secureModePromise = null;
+// Retain the idempotency key while this form is retried after an uncertain
+// network result. A changed form deliberately starts a different delivery.
+let openingDeliveryAttempt = null;
 
 const {
   createStockBatchId,
@@ -168,6 +172,30 @@ function retrySecureModeCheck() {
   secureMode = { status: "loading", enabled: null };
   secureModePromise = null;
   renderReceiveStock("", values);
+}
+
+function openingDeliveryPurchaseId(values, lines) {
+  const fingerprint = JSON.stringify({
+    supplier: values.supplier,
+    invoiceNumber: values.invoiceNumber,
+    purchaseDate: values.purchaseDate,
+    paymentStatus: values.paymentStatus,
+    dueDate: values.dueDate,
+    receivedBy: values.receivedBy,
+    notes: values.notes,
+    lines: lines.map((line) => ({
+      productId: line.productId,
+      bulkQuantityReceived: line.bulkQuantityReceived,
+      looseBaseQuantityReceived: line.looseBaseQuantityReceived,
+      totalPurchaseCost: line.totalPurchaseCost,
+      additionalExpenses: line.additionalExpenses,
+      expiryDate: line.expiryDate
+    }))
+  });
+  if (!openingDeliveryAttempt || openingDeliveryAttempt.fingerprint !== fingerprint) {
+    openingDeliveryAttempt = { fingerprint, purchaseId: createPurchaseId() };
+  }
+  return openingDeliveryAttempt.purchaseId;
 }
 
 function renderSupplierOptions(selectedSupplier = "") {
@@ -473,9 +501,37 @@ async function saveLegacyPurchase(values, lines) {
       source: ERROR_FLAGS.SOURCE_VALIDATION
     });
   }
-  const purchaseId = createPurchaseId();
+  const openingSetups = lines.map((line) => ({ line, setup: (state.openingStockProducts || []).find((entry) => entry.productId === line.productId) || null }));
+  const blocked = openingSetups.find(({ setup }) => setup && setup.status !== "verified");
+  if (blocked) {
+    throw createAppError("Confirm opening stock first. Open that product in Opening Stock before recording a delivery.", {
+      code: "opening-stock/confirm-first", source: ERROR_FLAGS.SOURCE_VALIDATION
+    });
+  }
+  const verified = openingSetups.filter(({ setup }) => setup?.status === "verified");
+  if (verified.length && verified.length !== lines.length) {
+    throw createAppError("Record verified Opening Stock deliveries separately so their approval can be tracked before stock changes.", {
+      code: "opening-stock/separate-delivery", source: ERROR_FLAGS.SOURCE_VALIDATION
+    });
+  }
+  const purchaseId = verified.length ? openingDeliveryPurchaseId(values, lines) : createPurchaseId();
   const receipts = lines.map((line) => buildLegacyReceipt(values, line, purchaseId));
   const totalAmount = receipts.reduce((sum, receipt) => sum + Number(receipt.totalLandedCost || 0), 0);
+  if (verified.length) {
+    const pending = await Promise.all(receipts.map((receipt, index) => submitVerifiedOpeningStockReceipt({
+      idempotencyKey: `opening-receipt-${purchaseId}-${index}`,
+      productId: receipt.productId,
+      bulkQuantity: Number(receipt.bulkQuantityReceived || 0),
+      looseBaseQuantity: Number(receipt.looseBaseQuantityReceived || 0),
+      supplier: receipt.supplier, invoiceNumber: receipt.invoiceNumber, purchaseDate: receipt.purchaseDate,
+      paymentStatus: receipt.paymentStatus, dueDate: receipt.dueDate || "", notes: receipt.notes || "", receivedBy: receipt.receivedBy,
+      totalPurchaseCostPesewas: Math.round(Number(receipt.totalPurchaseCost || 0) * 100),
+      additionalExpensesPesewas: Math.round(Number(receipt.additionalExpenses || 0) * 100), expiryDate: receipt.expiryDate || ""
+    })));
+    openingDeliveryAttempt = null;
+    renderPendingOpeningReceipts(receipts, totalAmount, pending.map((entry) => entry.receipt));
+    return;
+  }
   const cloudResult = await withTimeout(
     receivePurchaseInCloudTransaction({
       lines: receipts.map((receipt, index) => ({
@@ -494,6 +550,16 @@ async function saveLegacyPurchase(values, lines) {
 
   applyLegacyPurchaseLocally({ receipts, cloudLines: cloudResult?.lines || [] });
   renderStockSaved(receipts, totalAmount, purchaseId);
+}
+
+function renderPendingOpeningReceipts(receipts, totalAmount, pending) {
+  renderPage(`
+    <div class="page-title"><h2>Delivery awaiting approval</h2><p>The delivery was recorded, but verified stock has not changed.</p></div>
+    <div class="message success">${receipts.length} delivery line(s) are pending Manager or Admin approval. Current sellable stock is unchanged. Total amount: ${formatCurrency(totalAmount)}.</div>
+    <div class="inventory-list">${pending.map((entry) => `<div class="inventory-row"><strong>${escapeHtml(entry.productName)}</strong><br>${Number(entry.bulkQuantityReceived || 0)} ${escapeHtml(entry.bulkUnit || "bulk")}(s) + ${Number(entry.looseBaseQuantityReceived || 0)} ${escapeHtml(entry.baseUnit)} = ${Number(entry.quantityReceived)} ${escapeHtml(entry.baseUnit)}<br>Approval reference: ${escapeHtml(entry.id)}</div>`).join("")}</div>
+    <button onclick="navigate('openingStock')">Review Opening Stock</button>
+    <button onclick="renderReceiveStock()">Receive Another Purchase</button>
+  `);
 }
 
 function validatePurchase(values, lines, { requireSellingPrice }) {

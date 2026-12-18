@@ -126,7 +126,8 @@ function createLegacyStocktakingService({ db, FieldValue, HttpsError, now = () =
       if (retry) return retry;
       const [modeSnapshot, productSnapshot, openingSetupSnapshot] = await Promise.all([transaction.get(db.collection("settings").doc("secureSales")), transaction.get(db.collection("products").doc(payload.productId)), transaction.get(db.collection("openingStockProducts").doc(payload.productId))]);
       if (modeSnapshot.exists && modeSnapshot.data()?.enabled === true) fail("failed-precondition", "Secure inventory mode is enabled; legacy adjustments are unavailable.");
-      if (openingSetupSnapshot.exists && openingSetupSnapshot.data()?.status === "counting") fail("failed-precondition", "This product has an active opening-stock count. Cancel or confirm that count before adjusting stock.");
+      const openingStatus = openingSetupSnapshot.exists ? openingSetupSnapshot.data()?.status : "";
+      if (["unverified", "counting"].includes(openingStatus)) fail("failed-precondition", "Confirm opening stock first. This product has an active opening-stock setup.");
       if (!productSnapshot.exists) fail("not-found", "Product was not found.");
       const product = productSnapshot.data() || {};
       if (Number(product.inventorySchemaVersion) === 2) fail("failed-precondition", "Authoritative v2 products are not supported by legacy adjustments.");

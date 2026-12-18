@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { deleteApp, initializeApp } from "firebase/app";
 import { connectAuthEmulator, getAuth, signInWithEmailAndPassword } from "firebase/auth";
-import { connectFirestoreEmulator, doc, getDoc, getFirestore, runTransaction, setDoc, terminate } from "firebase/firestore";
+import { connectFirestoreEmulator, doc, getDoc, getFirestore, setDoc, terminate } from "firebase/firestore";
 import { connectFunctionsEmulator, getFunctions, httpsCallable } from "firebase/functions";
 import { DEMO_EMULATOR_PROJECT_ID, LOCAL_EMULATOR_ENDPOINTS, SYNTHETIC_EMULATOR_FIREBASE_CONFIG, assertLocalEmulatorTarget } from "../js/utils/emulatorConfig.mjs";
 import { resolvePersistedProductSellingPrice } from "../js/services/productPriceResolver.mjs";
@@ -201,14 +201,16 @@ try {
   assert.equal(individualQuote.data.sale.items[0].unitPricePesewas, 300);
   await assert.rejects(() => sales.call("quoteOpeningStockSale")({ items: [{ productId: provisionalProductId, quantity: 1, unit: "bulk" }], paymentMethod: "cash" }), failCode("failed-precondition"));
   await setDoc(doc(admin.db, "products", productId), { name: "Synthetic opening water", category: "Synthetic opening", baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12, quantity: 0, active: true, createdAt: new Date().toISOString() });
-  const setup = { productId, baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12, basePricePesewas: 300, bulkPricePesewas: 3600, expectedRevision: 0, confirmUncounted: true };
+  const setup = { productId, baseUnit: "Bottle", bulkUnit: "Carton", unitsPerBulk: 12, basePricePesewas: 1500, bulkPricePesewas: 18000, expectedRevision: 0, confirmUncounted: true };
   await assert.rejects(() => sales.call("configureOpeningStockProduct")(setup), failCode("permission-denied"));
   const configured = await admin.call("configureOpeningStockProduct")(setup);
   assert.equal(configured.data.setup.status, "unverified");
   await assert.rejects(() => setDoc(doc(sales.db, "openingStockProducts", productId), { status: "verified" }), (error) => error.code === "permission-denied");
+  await assert.rejects(() => setDoc(doc(keeper.db, "stockReceipts", `unverified-opening-receipt-${suffix}`), { productId, quantityReceived: 1 }), (error) => error.code === "permission-denied", "regular receiving is blocked before the count");
   const quote = await sales.call("quoteOpeningStockSale")({ items: [{ productId, quantity: 2, unit: "bulk" }], paymentMethod: "cash" });
   assert.equal(quote.data.sale.items[0].actualQtySold, 24);
   const salePayload = { idempotencyKey: `opening-stock-sale-${suffix}`, items: [{ productId, quantity: 2, unit: "bulk" }], paymentMethod: "cash", expectedQuoteFingerprint: quote.data.quoteFingerprint };
+  const staleBasketPayload = { ...salePayload, idempotencyKey: `opening-stock-stale-basket-${suffix}` };
   const first = await sales.call("submitOpeningStockSale")(salePayload);
   const retry = await sales.call("submitOpeningStockSale")(salePayload);
   assert.deepEqual(retry.data, first.data);
@@ -224,42 +226,43 @@ try {
   await assert.rejects(() => keeper.call("recordLegacyStockAdjustment")({ idempotencyKey: `opening-adjustment-${suffix}`, productId, batchId: "", adjustmentType: "Damaged", quantity: 1, unit: "Bottle", reason: "Synthetic", location: "Test", occurredAt: "2026-10-18T10:00" }), failCode("failed-precondition"));
   await admin.call("cancelOpeningStockCount")({ productId, expectedRevision: started.data.count.setupRevision });
   const restarted = await admin.call("startOpeningStockCount")({ productId, expectedRevision: 3 });
-  const confirmed = await admin.call("confirmOpeningStockCount")({ productId, expectedRevision: restarted.data.count.setupRevision, batches: [{ reference: "Shelf A", baseQuantity: 12 }, { reference: "Shelf B", baseQuantity: 3 }] });
-  assert.equal(confirmed.data.balance.totalBaseQuantity, 15);
+  const confirmed = await admin.call("confirmOpeningStockCount")({ productId, expectedRevision: restarted.data.count.setupRevision, batches: [{ reference: "Shelf A", baseQuantity: 100 }, { reference: "Shelf B", baseQuantity: 3 }] });
+  assert.equal(confirmed.data.balance.totalBaseQuantity, 103);
+  await assert.rejects(() => sales.call("submitOpeningStockSale")(staleBasketPayload), failCode("failed-precondition"), "a basket quoted before count approval must be revalidated");
   const balance = await getDoc(doc(admin.db, "openingStockBalances", productId));
   assert.equal(balance.data()?.costStatus, "unknown");
   assert.equal(balance.data()?.batches[0]?.expiryDate, null);
   const reloaded = await client("reloaded-sales", fixtureUsers.sales.email);
   const activatedProduct = (await getDoc(doc(reloaded.db, "products", productId))).data();
-  assert.equal(activatedProduct?.quantity, 15);
-  assert.equal(resolvePersistedProductSellingPrice(activatedProduct, "base"), 3);
-  assert.equal(resolvePersistedProductSellingPrice(activatedProduct, "bulk"), 36);
-  const normalSaleId = `normal-opening-sale-${suffix}`;
-  await runTransaction(reloaded.db, async (transaction) => {
-    const productRef = doc(reloaded.db, "products", productId);
-    const productSnapshot = await transaction.get(productRef);
-    const product = productSnapshot.data();
-    const unitPrice = resolvePersistedProductSellingPrice(product, "base");
-    assert.equal(unitPrice, 3);
-    assert.equal(unitPrice * 3, 9);
-    assert.equal(product.quantity, 15);
-    transaction.update(productRef, { quantity: product.quantity - 3, updatedAt: new Date().toISOString() });
-    transaction.set(doc(reloaded.db, "sales", normalSaleId), {
-      id: normalSaleId,
-      productId,
-      openingStock: false,
-      items: [{ productId, quantity: 3, saleUnit: "base", unit: "Bottle", unitPrice, total: unitPrice * 3, actualQtySold: 3, batchAllocations: [{ batchId: balance.data()?.batches[0]?.id, quantity: 3 }] }],
-      subtotalAmount: unitPrice * 3,
-      createdAt: new Date().toISOString()
-    });
-  });
-  assert.equal((await getDoc(doc(admin.db, "sales", normalSaleId))).data()?.subtotalAmount, 9);
-  assert.equal((await getDoc(doc(admin.db, "products", productId))).data()?.quantity, 12);
+  assert.equal(activatedProduct?.quantity, 103);
+  assert.equal(resolvePersistedProductSellingPrice(activatedProduct, "base"), 15);
+  assert.equal(resolvePersistedProductSellingPrice(activatedProduct, "bulk"), 180);
+  await assert.rejects(() => setDoc(doc(keeper.db, "stockReceipts", `verified-opening-receipt-${suffix}`), { productId, quantityReceived: 1 }), (error) => error.code === "permission-denied", "verified-opening receiving must use pending approval");
+  const deliveryPayload = { idempotencyKey: `verified-opening-delivery-${suffix}`, productId, bulkQuantity: 2, looseBaseQuantity: 0, supplier: "Synthetic Supplier", invoiceNumber: `INV-${suffix}`, purchaseDate: "2026-12-18T12:00", paymentStatus: "Paid in Full", dueDate: "", notes: "", receivedBy: "Synthetic Keeper", totalPurchaseCostPesewas: 36000, additionalExpensesPesewas: 0, expiryDate: "" };
+  const pendingDelivery = await keeper.call("submitVerifiedOpeningStockReceipt")(deliveryPayload);
+  assert.equal((await keeper.call("submitVerifiedOpeningStockReceipt")(deliveryPayload)).data.receipt.id, pendingDelivery.data.receipt.id, "delivery retry is idempotent");
+  assert.equal((await getDoc(doc(admin.db, "products", productId))).data()?.quantity, 103, "pending delivery cannot increase sellable stock");
+  await assert.rejects(() => sales.call("approveVerifiedOpeningStockReceipt")({ receiptId: pendingDelivery.data.receipt.requestId, expectedRevision: 1 }), failCode("permission-denied"));
+  await assert.rejects(() => manager.call("approveVerifiedOpeningStockReceipt")({ receiptId: pendingDelivery.data.receipt.requestId, expectedRevision: 2 }), failCode("aborted"));
+  await manager.call("approveVerifiedOpeningStockReceipt")({ receiptId: pendingDelivery.data.receipt.requestId, expectedRevision: 1 });
+  await manager.call("approveVerifiedOpeningStockReceipt")({ receiptId: pendingDelivery.data.receipt.requestId, expectedRevision: 1 });
+  assert.equal((await getDoc(doc(admin.db, "products", productId))).data()?.quantity, 127, "approved delivery posts exactly once");
+  const mixedLines = [{ productId, quantity: 3, unit: "bulk" }, { productId, quantity: 10, unit: "base" }];
+  const checkout = await reloaded.call("quoteBasketCheckout")({ protocolVersion: 1, paymentMethod: "cash", items: mixedLines });
+  assert.equal(checkout.data.route, "legacy");
+  assert.equal(checkout.data.quote.sale.totalAmountPesewas, 69000);
+  assert.equal(checkout.data.quote.sale.items.reduce((sum, item) => sum + item.baseQuantity, 0), 46);
+  const normalPayload = { idempotencyKey: `normal-opening-sale-${suffix}`, items: mixedLines, paymentMethod: "cash", expectedQuoteFingerprint: checkout.data.quote.quoteFingerprint };
+  const normal = await reloaded.call("submitLegacySale")(normalPayload);
+  await reloaded.call("submitLegacySale")(normalPayload);
+  assert.equal(normal.data.sale.totalAmountPesewas, 69000);
+  assert.equal((await getDoc(doc(admin.db, "products", productId))).data()?.quantity, 81);
+  await assert.rejects(() => reloaded.call("quoteBasketCheckout")({ protocolVersion: 1, paymentMethod: "cash", items: [{ productId, quantity: 6, unit: "bulk" }, { productId, quantity: 10, unit: "base" }] }), failCode("failed-precondition"));
   const afterSaleReload = await client("after-sale-reload", fixtureUsers.sales.email);
   const afterSaleProduct = (await getDoc(doc(afterSaleReload.db, "products", productId))).data();
-  assert.equal(afterSaleProduct?.quantity, 12);
-  assert.equal(resolvePersistedProductSellingPrice(afterSaleProduct, "base"), 3);
-  assert.equal(resolvePersistedProductSellingPrice(afterSaleProduct, "bulk"), 36);
+  assert.equal(afterSaleProduct?.quantity, 81);
+  assert.equal(resolvePersistedProductSellingPrice(afterSaleProduct, "base"), 15);
+  assert.equal(resolvePersistedProductSellingPrice(afterSaleProduct, "bulk"), 180);
   await assert.rejects(() => setDoc(doc(sales.db, "openingStockBalances", productId), { productId, totalBaseQuantity: 999 }), (error) => error.code === "permission-denied");
   console.log(`PASS: provisional no-pack base, bulk, packaged base, and mixed base-plus-bulk sales/retries/revisions plus review/direct-write denial and approved opening-stock activation verified in ${DEMO_EMULATOR_PROJECT_ID}.`);
 } finally {

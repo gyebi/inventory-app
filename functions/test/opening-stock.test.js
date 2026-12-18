@@ -15,6 +15,7 @@ class FakeHttpsError extends Error {
 function fixture(overrides = {}) {
   const documents = new Map(Object.entries({
     "users/admin": { role: "admin", active: true },
+    "users/manager": { role: "manager", active: true },
     "users/sales": { role: "sales", active: true },
     "settings/secureSales": { enabled: false },
     "settings/tax": { enabled: false, taxMode: "exempt" },
@@ -108,7 +109,7 @@ test("Admin setup preserves product stock, prices and tax settings", async () =>
   assert.equal(result.setup.bulkPricePesewas, 3200);
   assert.equal(result.setup.revision, 1);
   assert.equal(JSON.stringify(result).includes("<server-timestamp>"), false);
-  assert.equal(documents.size, 6);
+  assert.equal(documents.size, 7);
 });
 
 test("unauthenticated, sales and inactive Admin callers cannot configure", async () => {
@@ -450,6 +451,30 @@ test("explicit zero opening count activates normal stock control without inventi
   assert.equal(documents.get("products/water").quantity, 0);
   assert.equal(documents.has("stockReceipts/water"), false);
   assert.equal(documents.get("openingStockBalances/water").batches.length, 0);
+});
+
+test("verified opening deliveries stay pending until manager approval and post once", async () => {
+  const { api, documents } = fixture();
+  await api.configureProduct(request());
+  const started = await api.startCount(request({ productId: "water", expectedRevision: 1 }));
+  await api.confirmCount(request({ productId: "water", expectedRevision: started.count.setupRevision, batches: [{ reference: "Shelf", baseQuantity: 103 }] }));
+  const delivery = {
+    idempotencyKey: "verified-opening-delivery-001", productId: "water", bulkQuantity: 2, looseBaseQuantity: 0,
+    supplier: "Synthetic Supplier", invoiceNumber: "INV-103", purchaseDate: "2026-12-18T12:00", paymentStatus: "Paid in Full", dueDate: "", notes: "", receivedBy: "Store", totalPurchaseCostPesewas: 36000, additionalExpensesPesewas: 0, expiryDate: ""
+  };
+  await rejectsCode(() => api.submitVerifiedReceipt(request(delivery, "sales")), "permission-denied");
+  const pending = await api.submitVerifiedReceipt(request(delivery));
+  assert.equal(documents.get("products/water").quantity, 103, "pending delivery cannot change stock");
+  assert.equal(pending.receipt.quantityReceived, 24);
+  const replay = await api.submitVerifiedReceipt(request(delivery));
+  assert.equal(replay.receipt.id, pending.receipt.id, "same delivery retry is idempotent");
+  await rejectsCode(() => api.approveVerifiedReceipt(request({ receiptId: pending.receipt.requestId, expectedRevision: 2 }, "manager")), "aborted");
+  const approved = await api.approveVerifiedReceipt(request({ receiptId: pending.receipt.requestId, expectedRevision: 1 }, "manager"));
+  assert.equal(approved.receipt.status, "approved");
+  assert.equal(documents.get("products/water").quantity, 127);
+  await api.approveVerifiedReceipt(request({ receiptId: pending.receipt.requestId, expectedRevision: 1 }, "manager"));
+  assert.equal(documents.get("products/water").quantity, 127, "approval retry cannot post twice");
+  assert.equal(documents.get(`stockReceipts/${pending.receipt.id}`).openingStockReceiptApproval, true);
 });
 
 const provisionalDetails = (overrides = {}) => ({
