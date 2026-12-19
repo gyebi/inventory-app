@@ -68,13 +68,18 @@ function createLegacyPriceInitializationService({ db, FieldValue, HttpsError, no
       if (!productSnapshot.exists) fail("not-found", "This product no longer exists. Refresh inventory before adding it.");
       const product = productSnapshot.data() || {};
       if (Number(product.inventorySchemaVersion) === 2) return { status: "secure_checkout" };
-      if (openingSnapshot.exists || provisionalSnapshot.exists) fail("failed-precondition", "This product is in the opening-stock workflow. Use its approved checkout path.");
+      // Count confirmation hands a product back to normal legacy checkout.
+      // The provisional audit record intentionally remains, so only a
+      // server-confirmed verified Opening Stock setup may pass this guard.
+      const verifiedOpening = openingSnapshot.exists && openingSnapshot.data()?.status === "verified";
+      if (!verifiedOpening && (openingSnapshot.exists || provisionalSnapshot.exists)) fail("failed-precondition", "This product is in the opening-stock workflow. Use its approved checkout path.");
       const setup = { baseUnit: String(product.baseUnit || "").trim(), bulkUnit: String(product.bulkUnit || "").trim(), unitsPerBulk: product.unitsPerBulk };
       assertProduct(product, setup, product.quantity, value.saleUnit);
       const baseQuantity = value.saleUnit === "bulk" ? value.quantity * product.unitsPerBulk : value.quantity;
       if (product.quantity < baseQuantity) fail("failed-precondition", "Not enough stock is available for the selected unit.");
       const pricePesewas = approvedLegacyUnitPricePesewas(product, value.saleUnit);
-      return pricePesewas ? { status: "approved", saleUnit: value.saleUnit, unitPricePesewas: pricePesewas } : {
+      if (verifiedOpening && !pricePesewas) fail("failed-precondition", "Verified Opening Stock has no approved price. Reconcile the approved setup before checkout.");
+      return pricePesewas ? { status: verifiedOpening ? "verified_opening_stock" : "approved", saleUnit: value.saleUnit, unitPricePesewas: pricePesewas } : {
         status: "missing_price", saleUnit: value.saleUnit, mayInitialize: profile.role === "admin", expectedSetup: setup, expectedQuantity: product.quantity, existingPrices: prices(product)
       };
     });

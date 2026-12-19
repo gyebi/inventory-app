@@ -237,6 +237,8 @@ try {
   assert.equal(activatedProduct?.quantity, 103);
   assert.equal(resolvePersistedProductSellingPrice(activatedProduct, "base"), 15);
   assert.equal(resolvePersistedProductSellingPrice(activatedProduct, "bulk"), 180);
+  const verifiedPriceHandoff = await reloaded.call("checkLegacyPosPrice")({ productId, saleUnit: "base", quantity: 1 });
+  assert.deepEqual(verifiedPriceHandoff.data, { status: "verified_opening_stock", saleUnit: "base", unitPricePesewas: 1500 });
   await assert.rejects(() => setDoc(doc(keeper.db, "stockReceipts", `verified-opening-receipt-${suffix}`), { productId, quantityReceived: 1 }), (error) => error.code === "permission-denied", "verified-opening receiving must use pending approval");
   const deliveryPayload = { idempotencyKey: `verified-opening-delivery-${suffix}`, productId, bulkQuantity: 2, looseBaseQuantity: 0, supplier: "Synthetic Supplier", invoiceNumber: `INV-${suffix}`, purchaseDate: "2026-12-18T12:00", paymentStatus: "Paid in Full", dueDate: "", notes: "", receivedBy: "Synthetic Keeper", totalPurchaseCostPesewas: 36000, additionalExpensesPesewas: 0, expiryDate: "" };
   const pendingDelivery = await keeper.call("submitVerifiedOpeningStockReceipt")(deliveryPayload);

@@ -638,7 +638,7 @@ async function addSaleCartItem(retry = null) {
         renderSales(`${getSaleUnitDisplayLabel(product, saleUnit)} needs an approved initial price before it can be added.`);
         return;
       }
-      if (priceCheck?.status !== "approved") {
+      if (priceCheck?.status !== "approved" && priceCheck?.status !== "verified_opening_stock") {
         renderSales("This product must use its current server-approved checkout path. Refresh inventory and try again.");
         return;
       }
