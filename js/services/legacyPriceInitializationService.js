@@ -8,6 +8,11 @@ const appError = (error, fallback) => createAppError(String(error?.message || fa
 });
 
 export async function checkLegacyPosPrice({ productId, saleUnit, quantity }) {
+  // The browser regression harness drives the actual Add to cart button with
+  // a local callable fixture. Production and staging always use Functions.
+  if (import.meta.env.MODE === "emulator" && globalThis.__jyaanoBrowserTestLegacyPrice) {
+    return globalThis.__jyaanoBrowserTestLegacyPrice({ productId, saleUnit, quantity });
+  }
   try {
     return /** @type {any} */ ((await httpsCallable(functions, "checkLegacyPosPrice")({ productId, saleUnit, quantity })).data);
   } catch (error) { throw appError(error, "Unable to confirm the current approved price."); }
