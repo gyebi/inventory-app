@@ -1,6 +1,10 @@
 "use strict";
 
-const { approvedLegacyUnitPricePesewas, hasVerifiedLegacyPackaging, hasUnresolvedEachPackaging } = require("./legacyPriceRules");
+const {
+  approvedLegacyUnitPricePesewas, hasVerifiedLegacyPackaging,
+  hasUnresolvedEachPackaging, approvedOpeningUnitPricePesewas,
+  matchesVerifiedOpeningSetup
+} = require("./legacyPriceRules");
 
 // Controlled first-price approval for tracked legacy products. It is separate
 // from Price Changes: a unit with an approved price must be edited there.
@@ -68,13 +72,31 @@ function createLegacyPriceInitializationService({ db, FieldValue, HttpsError, no
       if (!productSnapshot.exists) fail("not-found", "This product no longer exists. Refresh inventory before adding it.");
       const product = productSnapshot.data() || {};
       if (Number(product.inventorySchemaVersion) === 2) return { status: "secure_checkout" };
-      if (openingSnapshot.exists || provisionalSnapshot.exists) fail("failed-precondition", "This product is in the opening-stock workflow. Use its approved checkout path.");
-      const setup = { baseUnit: String(product.baseUnit || "").trim(), bulkUnit: String(product.bulkUnit || "").trim(), unitsPerBulk: product.unitsPerBulk };
-      assertProduct(product, setup, product.quantity, value.saleUnit);
+      // Count confirmation hands a product back to normal legacy checkout.
+      // The provisional audit record intentionally remains, so only a
+      // server-confirmed verified Opening Stock setup may pass this guard.
+      const verifiedOpening = openingSnapshot.exists && openingSnapshot.data()?.status === "verified";
+      if (!verifiedOpening && (openingSnapshot.exists || provisionalSnapshot.exists)) fail("failed-precondition", "This product is in the opening-stock workflow. Use its approved checkout path.");
+      const approvedOpening = verifiedOpening ? openingSnapshot.data() || {} : null;
+      const setup = verifiedOpening
+        ? { baseUnit: String(approvedOpening.baseUnit || "").trim(), bulkUnit: String(approvedOpening.bulkUnit || "").trim(), unitsPerBulk: approvedOpening.unitsPerBulk }
+        : { baseUnit: String(product.baseUnit || "").trim(), bulkUnit: String(product.bulkUnit || "").trim(), unitsPerBulk: product.unitsPerBulk };
+      if (verifiedOpening) {
+        // A review flag is non-authoritative after an Admin-approved setup
+        // and physical count. Actual setup or price drift still blocks sale.
+        if (!hasVerifiedLegacyPackaging(approvedOpening, value.saleUnit) || !matchesVerifiedOpeningSetup(product, approvedOpening)) {
+          fail("failed-precondition", "Verified Opening Stock setup differs from the catalog. Reconcile it before checkout.");
+        }
+        if (!Number.isSafeInteger(product.quantity) || product.quantity < 1) fail("failed-precondition", "This tracked product has no available stock. Receive or reconcile stock before checkout.");
+      } else {
+        assertProduct(product, setup, product.quantity, value.saleUnit);
+      }
       const baseQuantity = value.saleUnit === "bulk" ? value.quantity * product.unitsPerBulk : value.quantity;
       if (product.quantity < baseQuantity) fail("failed-precondition", "Not enough stock is available for the selected unit.");
       const pricePesewas = approvedLegacyUnitPricePesewas(product, value.saleUnit);
-      return pricePesewas ? { status: "approved", saleUnit: value.saleUnit, unitPricePesewas: pricePesewas } : {
+      const approvedPricePesewas = verifiedOpening ? approvedOpeningUnitPricePesewas(approvedOpening, value.saleUnit) : null;
+      if (verifiedOpening && (!pricePesewas || pricePesewas !== approvedPricePesewas)) fail("failed-precondition", "Verified Opening Stock price differs from the approved setup. Reconcile it before checkout.");
+      return pricePesewas ? { status: verifiedOpening ? "verified_opening_stock" : "approved", saleUnit: value.saleUnit, unitPricePesewas: pricePesewas } : {
         status: "missing_price", saleUnit: value.saleUnit, mayInitialize: profile.role === "admin", expectedSetup: setup, expectedQuantity: product.quantity, existingPrices: prices(product)
       };
     });

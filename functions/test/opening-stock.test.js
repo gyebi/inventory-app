@@ -402,8 +402,10 @@ test("stale opening-stock confirmation and inactive cashiers cannot submit", asy
   await rejectsCode(() => api.submitSale(request({ idempotencyKey: "opening-inactive-sale-01", items: [{ productId: "water", quantity: 1, unit: "base" }], paymentMethod: "cash", expectedQuoteFingerprint: quote.quoteFingerprint }, "sales")), "permission-denied");
 });
 
-test("count cancellation releases the opening-sale lock and confirmation activates explicit zero or counted batches once", async () => {
-  const { api, documents } = fixture();
+test("count confirmation makes the approved catalog setup final and activates counted batches once", async () => {
+  const { api, documents } = fixture({
+    "products/water": { name: "Water", quantity: 0, active: true, baseUnit: "Each", bulkUnit: "Each", bulkEnabled: true, unitsPerBulk: 1, packagingNeedsReview: true }
+  });
   await api.configureProduct(request());
   const started = await api.startCount(request({ productId: "water", expectedRevision: 1 }));
   assert.equal(documents.get("openingStockProducts/water").status, "counting");
@@ -418,6 +420,11 @@ test("count cancellation releases the opening-sale lock and confirmation activat
   ] }));
   assert.equal(confirmed.balance.totalBaseQuantity, 15);
   assert.equal(documents.get("products/water").quantity, 15);
+  assert.equal(documents.get("products/water").baseUnit, "Bottle");
+  assert.equal(documents.get("products/water").bulkUnit, "Carton");
+  assert.equal(documents.get("products/water").bulkEnabled, true);
+  assert.equal(documents.get("products/water").unitsPerBulk, 12);
+  assert.equal(documents.get("products/water").packagingNeedsReview, false);
   assert.equal(documents.get("products/water").sellingPrice, 3);
   assert.equal(documents.get("products/water").bulkSellingPrice, 32);
   assert.equal(documents.get("openingStockProducts/water").status, "verified");

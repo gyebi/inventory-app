@@ -32,9 +32,14 @@ const click = (selector) => {
 
 const products = [
   { id: "bel-breeze", name: "Bel Breeze Can", active: true, quantity: 0, sellableQuantity: 0, baseUnit: "Can", bulkUnit: "Pack", unitsPerBulk: 6, sellingPrice: 2, bulkSellingPrice: 12 },
-  { id: "verified-water", name: "Verified Water", active: true, quantity: 12, sellableQuantity: 12, baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 6, sellingPrice: 3, bulkSellingPrice: 16 }
+  { id: "verified-jars", name: "Verified Jars", active: true, quantity: 12, sellableQuantity: 12, baseUnit: "Jar", bulkUnit: "Pallette", bulkEnabled: true, unitsPerBulk: 12, sellingPrice: 85, bulkSellingPrice: 1000, packagingNeedsReview: true }
 ];
-const state = { products, openingStockProducts: [], sales: [], settings: { tax: { enabled: true, pricingBasis: "inclusive" } } };
+const priceChecks = [];
+const state = { products, openingStockProducts: [{ productId: "verified-jars", status: "verified", revision: 3, baseUnit: "Jar", bulkUnit: "Pallette", bulkEnabled: true, unitsPerBulk: 12, basePricePesewas: 8500, bulkPricePesewas: 100000 }], sales: [], settings: { tax: { enabled: true, pricingBasis: "inclusive" } } };
+window.__jyaanoBrowserTestLegacyPrice = (request) => {
+  priceChecks.push(request);
+  return { status: request.productId === "verified-jars" ? "verified_opening_stock" : "approved", saleUnit: request.saleUnit, unitPricePesewas: request.productId === "verified-jars" ? (request.saleUnit === "bulk" ? 100000 : 8500) : 0 };
+};
 window.app = {
   state,
   ensureStockState() {},
@@ -76,10 +81,13 @@ try {
 
   // A verified line may follow provisional lines, and another provisional line
   // may follow it; coordinator grouping handles this mixed basket later.
-  select("productIndex", "verified-water");
+  select("productIndex", "verified-jars");
+  select("saleUnit", "base");
   input("qty", "1");
   click(".sale-add-button");
-  assert(document.querySelector(".sale-cart-list").textContent.includes("Verified Water"), "Verified line was not added after a provisional line.");
+  await waitFor(() => document.querySelector(".sale-cart-list").textContent.includes("Verified Jars"), "Verified Opening Stock line was not added through the actual Add to cart button.");
+  assert(priceChecks.some((request) => request.productId === "verified-jars" && request.saleUnit === "base" && request.quantity === 1), "Verified Opening Stock Add to cart did not obtain the server-approved price handoff.");
+  assert(document.querySelector(".sale-cart").textContent.includes("GH₵99.00"), "Verified Opening Stock line did not retain its approved GH₵85 Single price.");
   select("productIndex", "bel-breeze");
   await waitFor(() => document.getElementById("provisionalQuantity"), "Provisional form did not return after selecting it from a mixed cart.");
   select("provisionalSaleUnit", "base");

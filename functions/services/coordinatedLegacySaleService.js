@@ -5,7 +5,7 @@
 // and cost model, but gives a coordinator an idempotent, server-owned write.
 const crypto = require("node:crypto");
 const { createSaleTaxHelpers } = require("./saleTaxHelpers");
-const { approvedLegacyUnitPricePesewas } = require("./legacyPriceRules");
+const { approvedLegacyUnitPricePesewas, approvedOpeningUnitPricePesewas, matchesVerifiedOpeningSetup } = require("./legacyPriceRules");
 
 function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = () => new Date() }) {
   const fail = (code, message) => { throw new HttpsError(code, message); };
@@ -83,8 +83,12 @@ function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = 
       if (product.active === false || product.isActive === false || Number(product.inventorySchemaVersion) === 2) fail("failed-precondition", "This product is not eligible for verified legacy checkout.");
       // Opening and provisional lines must use their established callables.
       const [opening, provisional] = await Promise.all([transaction.get(db.collection("openingStockProducts").doc(productId)), transaction.get(db.collection("provisionalOpeningStockProducts").doc(productId))]);
-      if ((opening.exists && opening.data()?.status === "unverified") || (provisional.exists && provisional.data()?.status === "needs_review")) fail("failed-precondition", "This product must use its opening-stock checkout path.");
-      products.set(productId, { ref: snap.ref, product, batches: await legacyBatches(transaction, productId, product) });
+      const openingSetup = opening.exists ? opening.data() || {} : null;
+      if (openingSetup?.status === "unverified" || (provisional.exists && provisional.data()?.status === "needs_review")) fail("failed-precondition", "This product must use its opening-stock checkout path.");
+      if (openingSetup?.status === "verified" && !matchesVerifiedOpeningSetup(product, openingSetup)) {
+        fail("failed-precondition", "Verified Opening Stock setup differs from the catalog. Reconcile it before checkout.");
+      }
+      products.set(productId, { ref: snap.ref, product, openingSetup, batches: await legacyBatches(transaction, productId, product) });
     }
     let subtotalPesewas = 0;
     const demand = new Map();
@@ -95,6 +99,9 @@ function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = 
       const unitsPerBulk = Number.isSafeInteger(product.unitsPerBulk) && product.unitsPerBulk > 0 ? product.unitsPerBulk : 1;
       const unitPricePesewas = approvedLegacyUnitPricePesewas(product, line.unit);
       if (!unitPricePesewas) fail("failed-precondition", `A current approved ${line.unit === "base" ? "Single" : "Bulk"} selling price is required before checkout.`);
+      if (entry.openingSetup?.status === "verified" && unitPricePesewas !== approvedOpeningUnitPricePesewas(entry.openingSetup, line.unit)) {
+        fail("failed-precondition", "Verified Opening Stock price differs from the approved setup. Reconcile it before checkout.");
+      }
       const baseQuantity = line.unit === "bulk" ? line.quantity * unitsPerBulk : line.quantity;
       const unitCost = line.unit === "base" ? Number(product.costPrice || 0) : Number(product.bulkCostPrice ?? (Number(product.costPrice || 0) * unitsPerBulk));
       const lineTotalPesewas = unitPricePesewas * line.quantity;

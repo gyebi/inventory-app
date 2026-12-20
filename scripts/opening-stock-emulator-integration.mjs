@@ -200,7 +200,7 @@ try {
   const individualQuote = await sales.call("quoteOpeningStockSale")({ items: [{ productId: provisionalProductId, quantity: 2, unit: "base" }], paymentMethod: "cash" });
   assert.equal(individualQuote.data.sale.items[0].unitPricePesewas, 300);
   await assert.rejects(() => sales.call("quoteOpeningStockSale")({ items: [{ productId: provisionalProductId, quantity: 1, unit: "bulk" }], paymentMethod: "cash" }), failCode("failed-precondition"));
-  await setDoc(doc(admin.db, "products", productId), { name: "Synthetic opening water", category: "Synthetic opening", baseUnit: "Bottle", bulkUnit: "Pack", unitsPerBulk: 12, quantity: 0, active: true, createdAt: new Date().toISOString() });
+  await setDoc(doc(admin.db, "products", productId), { name: "Synthetic opening water", category: "Synthetic opening", baseUnit: "Each", bulkUnit: "Each", bulkEnabled: true, unitsPerBulk: 1, packagingNeedsReview: true, quantity: 0, active: true, createdAt: new Date().toISOString() });
   const setup = { productId, baseUnit: "Bottle", bulkUnit: "Carton", unitsPerBulk: 12, basePricePesewas: 1500, bulkPricePesewas: 18000, expectedRevision: 0, confirmUncounted: true };
   await assert.rejects(() => sales.call("configureOpeningStockProduct")(setup), failCode("permission-denied"));
   const configured = await admin.call("configureOpeningStockProduct")(setup);
@@ -235,8 +235,15 @@ try {
   const reloaded = await client("reloaded-sales", fixtureUsers.sales.email);
   const activatedProduct = (await getDoc(doc(reloaded.db, "products", productId))).data();
   assert.equal(activatedProduct?.quantity, 103);
+  assert.equal(activatedProduct?.baseUnit, "Bottle");
+  assert.equal(activatedProduct?.bulkUnit, "Carton");
+  assert.equal(activatedProduct?.bulkEnabled, true);
+  assert.equal(activatedProduct?.unitsPerBulk, 12);
+  assert.equal(activatedProduct?.packagingNeedsReview, false);
   assert.equal(resolvePersistedProductSellingPrice(activatedProduct, "base"), 15);
   assert.equal(resolvePersistedProductSellingPrice(activatedProduct, "bulk"), 180);
+  const verifiedPriceHandoff = await reloaded.call("checkLegacyPosPrice")({ productId, saleUnit: "base", quantity: 1 });
+  assert.deepEqual(verifiedPriceHandoff.data, { status: "verified_opening_stock", saleUnit: "base", unitPricePesewas: 1500 });
   await assert.rejects(() => setDoc(doc(keeper.db, "stockReceipts", `verified-opening-receipt-${suffix}`), { productId, quantityReceived: 1 }), (error) => error.code === "permission-denied", "verified-opening receiving must use pending approval");
   const deliveryPayload = { idempotencyKey: `verified-opening-delivery-${suffix}`, productId, bulkQuantity: 2, looseBaseQuantity: 0, supplier: "Synthetic Supplier", invoiceNumber: `INV-${suffix}`, purchaseDate: "2026-12-18T12:00", paymentStatus: "Paid in Full", dueDate: "", notes: "", receivedBy: "Synthetic Keeper", totalPurchaseCostPesewas: 36000, additionalExpensesPesewas: 0, expiryDate: "" };
   const pendingDelivery = await keeper.call("submitVerifiedOpeningStockReceipt")(deliveryPayload);

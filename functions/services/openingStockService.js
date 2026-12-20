@@ -1025,6 +1025,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
         quantity: totalBaseQuantity,
         baseUnit: approved.baseUnit,
         sellingPrice: approved.basePricePesewas / 100,
+        packagingNeedsReview: false,
         bulkEnabled: approved.bulkEnabled,
         bulkSellingPrice: approved.bulkEnabled ? approved.bulkPricePesewas / 100 : null,
         ...(approved.bulkEnabled
