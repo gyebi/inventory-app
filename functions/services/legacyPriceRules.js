@@ -31,4 +31,22 @@ function hasUnresolvedEachPackaging(product = {}) {
     (base === "each" && bulk === "each" && Number(product.unitsPerBulk || 0) === 1);
 }
 
-module.exports = { cedisToPesewas, approvedLegacyUnitPricePesewas, hasVerifiedLegacyPackaging, hasUnresolvedEachPackaging };
+function approvedOpeningUnitPricePesewas(setup = {}, saleUnit) {
+  const value = saleUnit === "base" ? setup.basePricePesewas : saleUnit === "bulk" ? setup.bulkPricePesewas : null;
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+// A verified Opening Stock document is the approval record. Product fields
+// must agree with it before legacy checkout can use the activated balance.
+function matchesVerifiedOpeningSetup(product = {}, setup = {}) {
+  const bulkEnabled = setup.bulkEnabled !== false;
+  if (String(product.baseUnit || "").trim() !== String(setup.baseUnit || "").trim() || (product.bulkEnabled !== false) !== bulkEnabled) return false;
+  if (!bulkEnabled) return product.bulkUnit == null && product.unitsPerBulk == null;
+  return String(product.bulkUnit || "").trim() === String(setup.bulkUnit || "").trim() && product.unitsPerBulk === setup.unitsPerBulk;
+}
+
+module.exports = {
+  cedisToPesewas, approvedLegacyUnitPricePesewas, hasVerifiedLegacyPackaging,
+  hasUnresolvedEachPackaging, approvedOpeningUnitPricePesewas,
+  matchesVerifiedOpeningSetup
+};
