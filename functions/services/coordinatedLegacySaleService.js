@@ -6,6 +6,7 @@
 const crypto = require("node:crypto");
 const { createSaleTaxHelpers } = require("./saleTaxHelpers");
 const { approvedLegacyUnitPricePesewas, approvedOpeningUnitPricePesewas, matchesVerifiedOpeningSetup } = require("./legacyPriceRules");
+const { paymentLabel, validatePaymentDetails } = require("./paymentDetails");
 
 function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = () => new Date() }) {
   const fail = (code, message) => { throw new HttpsError(code, message); };
@@ -15,12 +16,12 @@ function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = 
     add: (a, b, field) => { if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || b > Number.MAX_SAFE_INTEGER - a) fail("failed-precondition", `${field} exceeds supported precision.`); return a + b; },
     multiply: (a, b, field) => { if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 0 || b < 0 || (a && b > Math.floor(Number.MAX_SAFE_INTEGER / a))) fail("failed-precondition", `${field} exceeds supported precision.`); return a * b; }
   });
-  const payment = new Set(["cash", "mobile_money", "card"]);
-  const legacyPaymentLabel = (value) => ({ cash: "Cash", mobile_money: "MoMo", card: "Card" })[value];
+  const payment = new Set(["cash", "mobile_money", "cash_mobile_money", "card"]);
+  const legacyPaymentLabel = paymentLabel;
   const validKey = (key) => typeof key === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{15,127}$/.test(key);
 
   function input(data, committing = false) {
-    const allowed = new Set(["idempotencyKey", "items", "paymentMethod", "expectedQuoteFingerprint"]);
+    const allowed = new Set(["idempotencyKey", "items", "paymentMethod", "payment", "expectedQuoteFingerprint"]);
     if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).some((key) => !allowed.has(key))) fail("invalid-argument", "Invalid legacy sale request.");
     if (!Array.isArray(data.items) || data.items.length < 1 || data.items.length > 20) fail("invalid-argument", "A sale must contain 1 to 20 lines.");
     if (!payment.has(data.paymentMethod)) fail("invalid-argument", "Choose a supported payment method.");
@@ -34,7 +35,7 @@ function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = 
     });
     const duplicates = new Set();
     lines.forEach((line) => { const key = `${line.productId}\0${line.unit}`; if (duplicates.has(key)) fail("invalid-argument", "Combine duplicate product and unit lines."); duplicates.add(key); });
-    return { idempotencyKey: data.idempotencyKey || "", items: lines, paymentMethod: data.paymentMethod, expectedQuoteFingerprint: data.expectedQuoteFingerprint || "" };
+    return { idempotencyKey: data.idempotencyKey || "", items: lines, paymentMethod: data.paymentMethod, payment: data.payment, expectedQuoteFingerprint: data.expectedQuoteFingerprint || "" };
   }
   function actor(profile, uid) { return { uid, fullName: profile.fullName || profile.displayName || profile.username || uid, username: profile.username || "", role: profile.role }; }
   function quoteFingerprint(paymentMethod, items, tax) { return hash(JSON.stringify({ paymentMethod, items, tax })); }
@@ -134,8 +135,9 @@ function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = 
       const quote = await prepare(transaction, uid, parsed);
       if (quote.quoteFingerprint !== parsed.expectedQuoteFingerprint) fail("failed-precondition", "Prices, taxes, or stock changed before this sale was submitted. Review the refreshed quote.");
       const committedAt = now().toISOString(); const createdBy = actor(quote.profile, uid);
+      const paymentDetails = validatePaymentDetails({ method: parsed.paymentMethod, payment: parsed.payment, totalAmountPesewas: quote.tax.totalAmountPesewas, fail, allowLegacyOmission: true });
       quote.demand.forEach((baseQuantity, productId) => transaction.update(quote.products.get(productId).ref, { quantity: Number(quote.products.get(productId).product.quantity || 0) - baseQuantity, updatedAt: FieldValue.serverTimestamp(), updatedBy: uid }));
-      const sale = { id: saleRef.id, schemaVersion: 1, inventorySchemaVersion: 1, legacyCoordinator: true, costStatus: quote.costStatus, profit: quote.profit, currency: "GHS", paymentMethod: legacyPaymentLabel(parsed.paymentMethod), createdBy, user: createdBy.fullName, items: quote.items, productId: quote.items.length === 1 ? quote.items[0].productId : null, product: quote.items.length === 1 ? quote.items[0].name : "Multiple Items", qty: quote.items.length === 1 ? quote.items[0].quantity : quote.items.length, saleUnit: quote.items.length === 1 ? quote.items[0].unit : "items", saleUnitType: quote.items.length === 1 ? quote.items[0].saleUnit : "mixed", actualQtySold: quote.items.reduce((sum, item) => sum + item.baseQuantity, 0), subtotalPesewas: quote.tax.subtotalPesewas, subtotalAmount: quote.tax.subtotalPesewas / 100, netAmountPesewas: quote.tax.netAmountPesewas, netAmount: quote.tax.netAmountPesewas / 100, grossAmountPesewas: quote.tax.grossAmountPesewas, grossAmount: quote.tax.grossAmountPesewas / 100, totalAmountPesewas: quote.tax.totalAmountPesewas, totalAmount: quote.tax.totalAmountPesewas / 100, pricingBasis: quote.tax.pricingBasis, pricingCalculationVersion: quote.tax.pricingCalculationVersion, taxBreakdown: legacyTax(quote.tax), taxSettingsSnapshot: quote.tax, quoteFingerprint: quote.quoteFingerprint, createdAt: committedAt, committedAt, syncStatus: "synced", cloudSyncedAt: committedAt };
+      const sale = { id: saleRef.id, schemaVersion: 1, inventorySchemaVersion: 1, legacyCoordinator: true, costStatus: quote.costStatus, profit: quote.profit, currency: "GHS", paymentMethod: legacyPaymentLabel(parsed.paymentMethod), ...(paymentDetails ? { payment: paymentDetails } : {}), createdBy, user: createdBy.fullName, items: quote.items, productId: quote.items.length === 1 ? quote.items[0].productId : null, product: quote.items.length === 1 ? quote.items[0].name : "Multiple Items", qty: quote.items.length === 1 ? quote.items[0].quantity : quote.items.length, saleUnit: quote.items.length === 1 ? quote.items[0].unit : "items", saleUnitType: quote.items.length === 1 ? quote.items[0].saleUnit : "mixed", actualQtySold: quote.items.reduce((sum, item) => sum + item.baseQuantity, 0), subtotalPesewas: quote.tax.subtotalPesewas, subtotalAmount: quote.tax.subtotalPesewas / 100, netAmountPesewas: quote.tax.netAmountPesewas, netAmount: quote.tax.netAmountPesewas / 100, grossAmountPesewas: quote.tax.grossAmountPesewas, grossAmount: quote.tax.grossAmountPesewas / 100, totalAmountPesewas: quote.tax.totalAmountPesewas, totalAmount: quote.tax.totalAmountPesewas / 100, pricingBasis: quote.tax.pricingBasis, pricingCalculationVersion: quote.tax.pricingCalculationVersion, taxBreakdown: legacyTax(quote.tax), taxSettingsSnapshot: quote.tax, quoteFingerprint: quote.quoteFingerprint, createdAt: committedAt, committedAt, syncStatus: "synced", cloudSyncedAt: committedAt };
       const response = { committed: true, saleId: saleRef.id, sale }; transaction.set(saleRef, { ...sale, serverCreatedAt: FieldValue.serverTimestamp(), idempotencyKeyHash: requestHash }); transaction.set(requestRef, { schemaVersion: 1, uid, intent, saleId: saleRef.id, response, createdAt: committedAt, serverCreatedAt: FieldValue.serverTimestamp() }); return response;
     });
   }

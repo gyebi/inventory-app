@@ -55,11 +55,11 @@ export async function quoteSecureCheckout({ cartItems, paymentMethod }) {
   }
 }
 
-export async function submitSecureCheckout({ cartItems, paymentMethod, expectedQuoteFingerprint }) {
+export async function submitSecureCheckout({ cartItems, paymentMethod, payment, expectedQuoteFingerprint }) {
   const currentUser = getCurrentUser();
   const actorId = String(currentUser?.uid || currentUser?.id || currentUser?.username || "").trim();
   if (!actorId) throw createAppError("Sign in before completing a secure sale.", { code: "unauthenticated", source: ERROR_FLAGS.SOURCE_AUTH });
-  const attempt = attemptStore.getOrCreate({ actorId, cartItems, paymentMethod, expectedQuoteFingerprint });
+  const attempt = attemptStore.getOrCreate({ actorId, cartItems, paymentMethod, payment, expectedQuoteFingerprint });
   const payload = JSON.parse(attempt.payloadJson);
   try {
     const submit = httpsCallable(functions, "submitSecureSale");

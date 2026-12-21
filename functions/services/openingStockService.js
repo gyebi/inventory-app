@@ -2,6 +2,7 @@
 
 const crypto = require("node:crypto");
 const { createSaleTaxHelpers } = require("./saleTaxHelpers");
+const { validatePaymentDetails } = require("./paymentDetails");
 
 function createOpeningStockService({ db, FieldValue, HttpsError }) {
   const PROVISIONAL_SHARED_PACKAGING_CONTRACT_VERSION = 2;
@@ -490,7 +491,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       fail("invalid-argument", "A provisional sale must contain 1 to 20 lines.");
     }
     const paymentMethod = data.paymentMethod;
-    if (!["cash", "mobile_money", "card"].includes(paymentMethod)) fail("invalid-argument", "Choose a supported payment method.");
+    if (!["cash", "mobile_money", "cash_mobile_money", "card"].includes(paymentMethod)) fail("invalid-argument", "Choose a supported payment method.");
     const seen = new Set();
     const items = data.items.map((item) => {
       if (!item || typeof item !== "object" || Array.isArray(item) ||
@@ -583,7 +584,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     }
 
     const paymentMethod = data.paymentMethod;
-    if (!["cash", "mobile_money", "card"].includes(paymentMethod)) {
+    if (!["cash", "mobile_money", "cash_mobile_money", "card"].includes(paymentMethod)) {
       fail("invalid-argument", "Choose a supported payment method.");
     }
 
@@ -753,7 +754,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
 
   function submitInput(data) {
     if (!data || typeof data !== "object" || Array.isArray(data) ||
-        Object.keys(data).some((key) => !["idempotencyKey", "items", "paymentMethod", "expectedQuoteFingerprint"].includes(key))) {
+        Object.keys(data).some((key) => !["idempotencyKey", "items", "paymentMethod", "payment", "expectedQuoteFingerprint"].includes(key))) {
       fail("invalid-argument", "Invalid opening-stock sale request.");
     }
     const idempotencyKey = requestKey(data.idempotencyKey);
@@ -763,7 +764,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     const quoteData = { items: data.items, paymentMethod: data.paymentMethod };
     // Quote validation is deliberately shared with submissions: the browser
     // never supplies prices, tax, labels, or conversions.
-    return { idempotencyKey, expectedQuoteFingerprint: data.expectedQuoteFingerprint, quoteData };
+    return { idempotencyKey, expectedQuoteFingerprint: data.expectedQuoteFingerprint, payment: data.payment, quoteData };
   }
 
   function actor(profile, uid) {
@@ -833,7 +834,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     if (!uid) fail("unauthenticated", "Sign in before completing a sale.");
     const input = submitInput(request.data);
 
-    const fingerprint = hash(JSON.stringify({ ...input.quoteData, expectedQuoteFingerprint: input.expectedQuoteFingerprint }));
+    const fingerprint = hash(JSON.stringify({ ...input.quoteData, payment: input.payment, expectedQuoteFingerprint: input.expectedQuoteFingerprint }));
     const requestRef = db.collection("openingStockSaleRequests").doc(hash(`${uid}\u0000${input.idempotencyKey}`));
     const saleId = `OSL-${hash(`${uid}\u0000${input.idempotencyKey}`).slice(0, 24)}`;
 
@@ -874,6 +875,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       }
 
       const { profile, calculatedTax } = await assertOpeningSaleStillCurrent(transaction, uid, quote);
+      const payment = validatePaymentDetails({ method: quote.sale.paymentMethod, payment: input.payment, totalAmountPesewas: calculatedTax.totalAmountPesewas, fail, allowLegacyOmission: true });
       const createdBy = actor(profile, uid);
       const committedAt = new Date().toISOString();
       const items = quote.sale.items.map((item) => ({ ...item }));
@@ -887,6 +889,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
         profit: null,
         currency: "GHS",
         paymentMethod: quote.sale.paymentMethod,
+        ...(payment ? { payment } : {}),
         createdBy,
         user: createdBy.fullName,
         items,
@@ -1042,7 +1045,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
 
   function provisionalSubmitInput(data) {
     if (!data || typeof data !== "object" || Array.isArray(data) ||
-        Object.keys(data).some((key) => !["idempotencyKey", "expectedQuoteFingerprint", "items", "paymentMethod", "authorizeEnteredPrices"].includes(key))) {
+        Object.keys(data).some((key) => !["idempotencyKey", "expectedQuoteFingerprint", "items", "paymentMethod", "payment", "authorizeEnteredPrices"].includes(key))) {
       fail("invalid-argument", "Invalid provisional opening-stock sale request.");
     }
     const idempotencyKey = requestKey(data.idempotencyKey);
@@ -1052,7 +1055,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     if (data.authorizeEnteredPrices !== undefined && typeof data.authorizeEnteredPrices !== "boolean") {
       fail("invalid-argument", "Price authorization must be confirmed explicitly.");
     }
-    return { idempotencyKey, expectedQuoteFingerprint: data.expectedQuoteFingerprint,
+    return { idempotencyKey, expectedQuoteFingerprint: data.expectedQuoteFingerprint, payment: data.payment,
       authorizeEnteredPrices: data.authorizeEnteredPrices === true,
       quoteData: provisionalQuoteInput({ items: data.items, paymentMethod: data.paymentMethod }) };
   }
@@ -1061,7 +1064,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     const uid = request.auth?.uid;
     if (!uid) fail("unauthenticated", "Sign in before completing a sale.");
     const input = provisionalSubmitInput(request.data);
-    const fingerprint = hash(JSON.stringify({ ...input.quoteData, expectedQuoteFingerprint: input.expectedQuoteFingerprint,
+    const fingerprint = hash(JSON.stringify({ ...input.quoteData, payment: input.payment, expectedQuoteFingerprint: input.expectedQuoteFingerprint,
       authorizeEnteredPrices: input.authorizeEnteredPrices }));
     const requestHash = hash(`${uid}\u0000${input.idempotencyKey}`);
     const requestRef = db.collection("provisionalOpeningStockSaleRequests").doc(requestHash);
@@ -1104,6 +1107,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
         fail("failed-precondition", "Provisional details, tax settings, or eligibility changed. Review the refreshed checkout before confirming.");
       }
       const createdBy = actor(profile, uid);
+      const payment = validatePaymentDetails({ method: quote.sale.paymentMethod, payment: input.payment, totalAmountPesewas: calculatedTax.totalAmountPesewas, fail, allowLegacyOmission: true });
       const committedAt = new Date().toISOString();
       // Only units that have never been authorized are added here. A retry
       // recovers before this point, and later sales at the saved price need no
@@ -1150,7 +1154,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
       const sale = {
         id: saleId, schemaVersion: 1, inventorySchemaVersion: 1,
         openingStock: true, provisionalOpeningStock: true, stockEffect: "unverified",
-        costStatus: "unknown", profit: null, currency: "GHS", paymentMethod: quote.sale.paymentMethod,
+        costStatus: "unknown", profit: null, currency: "GHS", paymentMethod: quote.sale.paymentMethod, ...(payment ? { payment } : {}),
         createdBy, user: createdBy.fullName, items, productId: items.length === 1 ? items[0].productId : null,
         product: items.length === 1 ? items[0].name : "Multiple Items", qty: items.length === 1 ? items[0].quantity : items.length,
         saleUnit: items.length === 1 ? items[0].unitLabel : "items", saleUnitType: items.length === 1 ? items[0].saleUnit : "mixed",

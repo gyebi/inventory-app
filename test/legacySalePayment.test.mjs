@@ -7,7 +7,7 @@ import {
 } from "../js/services/legacySalePayment.js";
 
 test("legacy payment methods accept existing POS values and default omitted values to Cash", () => {
-  assert.deepEqual(LEGACY_SALE_PAYMENT_METHODS, ["Cash", "MoMo", "Card"]);
+  assert.deepEqual(LEGACY_SALE_PAYMENT_METHODS, ["Cash", "MoMo", "Cash + MoMo", "Card"]);
   assert.equal(normalizeLegacySalePaymentMethod(), "Cash");
   for (const paymentMethod of LEGACY_SALE_PAYMENT_METHODS) {
     assert.equal(normalizeLegacySalePaymentMethod(paymentMethod), paymentMethod);
@@ -16,7 +16,7 @@ test("legacy payment methods accept existing POS values and default omitted valu
 
 test("legacy payment methods reject invalid explicit values", () => {
   for (const paymentMethod of ["", "cash", "Credit", null, " Cash "]) {
-    assert.throws(() => normalizeLegacySalePaymentMethod(paymentMethod), /Cash, MoMo, or Card/);
+    assert.throws(() => normalizeLegacySalePaymentMethod(paymentMethod), /Cash, MoMo, Cash \+ MoMo, or Card/);
   }
 });
 

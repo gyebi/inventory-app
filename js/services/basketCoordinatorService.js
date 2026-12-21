@@ -5,7 +5,7 @@ import { buildCombinedReceipt } from "./combinedReceiptService.js";
 
 export const COORDINATED_BASKET_PROTOCOL_VERSION = 1;
 const STORAGE_KEY = "jyaano_coordinated_basket_attempt";
-const PAYMENT = { Cash: "cash", MoMo: "mobile_money", Card: "card" };
+const PAYMENT = { Cash: "cash", MoMo: "mobile_money", "Cash + MoMo": "cash_mobile_money", Card: "card" };
 const unknown = (error) => ["unavailable", "deadline-exceeded", "network-request-failed", "resource-exhausted"].includes(String(error?.code || "").replace("functions/", ""));
 const ATTEMPT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$/;
 const ATTEMPT_STATUSES = new Set(["ready", "partial", "uncertain", "completed"]);
@@ -30,7 +30,7 @@ const load = () => {
 const save = (value) => { localStorage.setItem(STORAGE_KEY, JSON.stringify(value)); return value; };
 const freshId = () => `basket-${crypto.randomUUID().replaceAll("-", "")}`;
 const wireItems = (cart) => cart.map((item) => ({ productId: item.productId, quantity: item.quantity, unit: item.saleUnit || item.unit || "base", ...(item.provisionalOpeningStock ? { details: item.provisionalDetails, expectedRevision: item.provisionalExpectedRevision } : {}) }));
-function payload(cart, paymentMethod, attempt) { return { protocolVersion: COORDINATED_BASKET_PROTOCOL_VERSION, attemptId: attempt.id, version: attempt.version, items: wireItems(cart), paymentMethod: PAYMENT[paymentMethod] || String(paymentMethod || "").toLowerCase() }; }
+function payload(cart, paymentMethod, payment, attempt) { return { protocolVersion: COORDINATED_BASKET_PROTOCOL_VERSION, attemptId: attempt.id, version: attempt.version, items: wireItems(cart), paymentMethod: PAYMENT[paymentMethod] || String(paymentMethod || "").toLowerCase(), ...(payment ? { payment } : {}) }; }
 function errorFor(error, { preflight = false } = {}) {
   const message = String(error?.message || "Coordinated checkout could not be completed.");
   const code = String(error?.code || "").replace("functions/", "");
@@ -59,12 +59,12 @@ export async function quoteBasketCheckout(cart, paymentMethod) {
     return response;
   } catch (error) { throw errorFor(error, { preflight: true }); }
 }
-export async function quoteCoordinatedBasket(cart, paymentMethod) {
+export async function quoteCoordinatedBasket(cart, paymentMethod, payment = undefined) {
   const existing = load();
   if (existing?.recoveryError) throw createAppError(existing.recoveryError, { code: "basket/invalid-saved-attempt", source: ERROR_FLAGS.SOURCE_VALIDATION });
   const attempt = existing && existing.status !== "completed" ? existing : { id: freshId(), version: 1 };
   try {
-    const request = payload(cart, paymentMethod, attempt);
+    const request = payload(cart, paymentMethod, payment, attempt);
     const fixture = browserTestCoordinator();
     const response = /** @type {any} */ (fixture?.quote
       ? await fixture.quote(request)
@@ -73,15 +73,15 @@ export async function quoteCoordinatedBasket(cart, paymentMethod) {
     // A status transition can make a just-preflighted mixed basket ordinary.
     // This is an explicit server route result, not a generic-error fallback.
     if (["legacy", "opening", "provisional"].includes(response.route)) return { response };
-    return save({ ...attempt, id: response.id, version: response.version, status: response.status, cart: wireItems(cart), paymentMethod: payload(cart, paymentMethod, attempt).paymentMethod, response });
+    return save({ ...attempt, id: response.id, version: response.version, status: response.status, cart: wireItems(cart), paymentMethod: payload(cart, paymentMethod, payment, attempt).paymentMethod, payment, response });
   } catch (error) { throw errorFor(error); }
 }
-export async function submitCoordinatedBasket(cart, paymentMethod) {
+export async function submitCoordinatedBasket(cart, paymentMethod, payment = undefined) {
   const attempt = load();
   if (attempt?.recoveryError) throw createAppError(attempt.recoveryError, { code: "basket/invalid-saved-attempt", source: ERROR_FLAGS.SOURCE_VALIDATION });
   if (!attempt?.id) throw createAppError("The saved coordinated quote is missing. Refresh and review the basket before confirming.", { code: "basket/missing-attempt", source: ERROR_FLAGS.SOURCE_VALIDATION });
   try {
-    const response = /** @type {any} */ ((await httpsCallable(functions, "submitCoordinatedBasket")(payload(cart, paymentMethod, attempt))).data);
+    const response = /** @type {any} */ ((await httpsCallable(functions, "submitCoordinatedBasket")(payload(cart, paymentMethod, payment || attempt.payment, attempt))).data);
     const saved = save({ ...attempt, version: response.version, status: response.status, response });
     return saved;
   } catch (error) { throw errorFor(error); }
@@ -93,7 +93,7 @@ export async function discoverCoordinatedBaskets() {
       ? await fixture.discover({ protocolVersion: COORDINATED_BASKET_PROTOCOL_VERSION })
       : /** @type {any} */ ((await httpsCallable(functions, "getCoordinatedBasketAttempts")({ protocolVersion: COORDINATED_BASKET_PROTOCOL_VERSION })).data)?.attempts || [];
     const attempt = attempts[0];
-    if (attempt) save({ id: attempt.id, version: attempt.version, status: attempt.status, paymentMethod: attempt.paymentMethod, cart: attempt.groups.flatMap((group) => group.items || []), response: attempt });
+    if (attempt) save({ id: attempt.id, version: attempt.version, status: attempt.status, paymentMethod: attempt.paymentMethod, ...(attempt.payment ? { payment: attempt.payment } : {}), cart: attempt.groups.flatMap((group) => group.items || []), response: attempt });
     return attempts;
   } catch (error) { throw errorFor(error); }
 }

@@ -131,6 +131,25 @@ function getCashierName(sale = {}) {
   );
 }
 
+function paymentContent(sale = {}, totalAmount = 0) {
+  const saved = sale.payment;
+  if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+    const integer = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+    const cashAppliedPesewas = integer(saved.cashAppliedPesewas);
+    const momoAppliedPesewas = integer(saved.momoAppliedPesewas);
+    const totalPaidPesewas = integer(saved.totalPaidPesewas);
+    const cashReceivedPesewas = integer(saved.cashReceivedPesewas);
+    const changeGivenPesewas = integer(saved.changeGivenPesewas);
+    if ([cashAppliedPesewas, momoAppliedPesewas, totalPaidPesewas, cashReceivedPesewas, changeGivenPesewas].every((value) => value !== null)) {
+      return { recorded: true, legacy: false, method: cleanText(saved.method || sale.paymentMethod), cashApplied: cashAppliedPesewas / 100, momoApplied: momoAppliedPesewas / 100, totalPaid: totalPaidPesewas / 100, cashReceived: cashReceivedPesewas / 100, changeGiven: changeGivenPesewas / 100 };
+    }
+  }
+  // Historical sales retain their recorded method and total but never acquire
+  // made-up tender/change values during a reprint.
+  const method = cleanText(sale.paymentMethod, "");
+  return method ? { recorded: true, legacy: true, method, cashApplied: null, momoApplied: null, totalPaid: totalAmount, cashReceived: null, changeGiven: null } : { recorded: false };
+}
+
 function receiptSection(item = {}) {
   return item.receiptSource === "opening-stock" ? "opening-stock" : "counted-stock";
 }
@@ -211,6 +230,7 @@ function createReceiptContent(sale = {}) {
     })),
     tax: getTaxBreakdown(sale),
     totalAmount: amount(sale.totalAmountPesewas) / 100 || amount(sale.totalAmount),
+    payment: paymentContent(sale, amount(sale.totalAmountPesewas) / 100 || amount(sale.totalAmount)),
     combinedReceipt,
     componentReferences,
     sections: combinedReceipt ? sectionContent(items.map((item = {}) => ({ ...item, totalPesewas: savedPesewas(item, "lineTotal") ?? amountPesewas(item.total) }))) : [],
@@ -334,7 +354,24 @@ function buildReceiptText(source = {}, { paperWidthMm = 58 } = {}) {
 
   lines.push(
     "=".repeat(lineWidth),
-    leftRight(receipt.combinedReceipt ? "FINAL PAYABLE TOTAL" : "TOTAL", formatCurrency(receipt.totalAmount), lineWidth),
+    leftRight(receipt.combinedReceipt ? "FINAL PAYABLE TOTAL" : "TOTAL", formatCurrency(receipt.totalAmount), lineWidth)
+  );
+  if (receipt.payment?.recorded) {
+    lines.push("Payments");
+    if (receipt.payment.legacy) {
+      lines.push(leftRight("Recorded method", receipt.payment.method, lineWidth));
+    } else {
+      if (receipt.payment.cashApplied > 0) lines.push(leftRight("Cash", formatCurrency(receipt.payment.cashApplied), lineWidth));
+      if (receipt.payment.momoApplied > 0) lines.push(leftRight("MoMo", formatCurrency(receipt.payment.momoApplied), lineWidth));
+    }
+    lines.push(leftRight("Total Paid", formatCurrency(receipt.payment.totalPaid), lineWidth));
+    if (!receipt.payment.legacy && receipt.payment.cashReceived > 0) {
+      lines.push(leftRight("Cash Received", formatCurrency(receipt.payment.cashReceived), lineWidth));
+      lines.push(leftRight("Used towards this order", formatCurrency(receipt.payment.cashApplied), lineWidth));
+      lines.push(leftRight("Change", formatCurrency(receipt.payment.changeGiven), lineWidth));
+    }
+  }
+  lines.push(
     "=".repeat(lineWidth),
     "",
     center("Merry Christmas and a Prosperous New Year!", lineWidth),

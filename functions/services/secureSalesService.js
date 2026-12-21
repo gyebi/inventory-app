@@ -2,9 +2,9 @@
 
 const crypto = require("node:crypto");
 const { DEFAULT_TAX_SETTINGS, createSaleTaxHelpers } = require("./saleTaxHelpers");
+const { normalizePaymentMethod, validatePaymentDetails } = require("./paymentDetails");
 
 const SALES_ROLES = new Set(["admin", "sales"]);
-const PAYMENT_METHODS = new Set(["cash", "mobile_money", "card", "credit", "other"]);
 const BUSINESS_TIME_ZONE = "Africa/Accra";
 const MAX_ITEMS_PER_SALE = 20;
 const MAX_BATCHES_PER_PRODUCT = 10;
@@ -38,7 +38,7 @@ function createSecureSalesService({ db, FieldValue, HttpsError, now = () => new 
 
   function normalizeRequest(data, { requireIdempotencyKey = true, requireQuoteFingerprint = false } = {}) {
     const request = object(data, "request");
-    allowed(request, new Set(["idempotencyKey", "items", "paymentMethod", "expectedQuoteFingerprint"]), "request");
+    allowed(request, new Set(["idempotencyKey", "items", "paymentMethod", "payment", "expectedQuoteFingerprint"]), "request");
     const idempotencyKey = String(request.idempotencyKey || "").trim();
     if (requireIdempotencyKey && !/^[A-Za-z0-9][A-Za-z0-9._-]{15,127}$/.test(idempotencyKey)) fail("invalid-argument", "idempotencyKey must be 16-128 URL-safe characters and be persisted before submission.");
     if (!Array.isArray(request.items) || request.items.length < 1 || request.items.length > MAX_ITEMS_PER_SALE) fail("invalid-argument", `items must contain between 1 and ${MAX_ITEMS_PER_SALE} items.`);
@@ -55,12 +55,11 @@ function createSecureSalesService({ db, FieldValue, HttpsError, now = () => new 
       if (unit !== "base" && unit !== "bulk") fail("invalid-argument", "Each item unit must be either base or bulk.");
       return { productId, quantity: item.quantity, unit };
     });
-    const paymentMethod = request.paymentMethod === undefined || request.paymentMethod === null || request.paymentMethod === "" ? null : String(request.paymentMethod).trim().toLowerCase();
-    if (paymentMethod !== null && !PAYMENT_METHODS.has(paymentMethod)) fail("invalid-argument", "paymentMethod is not supported.");
+    const paymentMethod = normalizePaymentMethod(request.paymentMethod, fail);
     const expectedQuoteFingerprint = String(request.expectedQuoteFingerprint || "").trim();
     if (requireQuoteFingerprint && !/^[a-f0-9]{64}$/.test(expectedQuoteFingerprint)) fail("failed-precondition", "A current secure checkout quote is required before submission.");
     if (!requireQuoteFingerprint && expectedQuoteFingerprint) fail("invalid-argument", "Quotes cannot include an expectedQuoteFingerprint.");
-    return { idempotencyKey, items, paymentMethod, expectedQuoteFingerprint };
+    return { idempotencyKey, items, paymentMethod, payment: request.payment, expectedQuoteFingerprint };
   }
 
   function businessDate() {
@@ -226,11 +225,14 @@ function createSecureSalesService({ db, FieldValue, HttpsError, now = () => new 
       const committedAt = now().toISOString();
       const createdBy = { uid, fullName: profile.fullName || profile.displayName || profile.username || uid, username: profile.username || "", role: profile.role };
       const quoteFingerprint = createQuoteFingerprint({ paymentMethod: payload.paymentMethod, items, subtotalPesewas, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas });
-      const returnedSale = { id: saleRef?.id || null, committed: commit, createdAt: committedAt, committedAt, currency: "GHS", paymentMethod: payload.paymentMethod, createdBy, items, subtotalPesewas: taxBreakdown.subtotalPesewas, netAmountPesewas: taxBreakdown.netAmountPesewas, grossAmountPesewas: taxBreakdown.grossAmountPesewas, pricingBasis: taxBreakdown.pricingBasis, pricingCalculationVersion: taxBreakdown.pricingCalculationVersion, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas, quoteFingerprint };
-      const response = { saleId: saleRef?.id || null, committed: commit, committedAt, currency: "GHS", paymentMethod: payload.paymentMethod, createdBy, items, subtotalPesewas: taxBreakdown.subtotalPesewas, netAmountPesewas: taxBreakdown.netAmountPesewas, grossAmountPesewas: taxBreakdown.grossAmountPesewas, pricingBasis: taxBreakdown.pricingBasis, pricingCalculationVersion: taxBreakdown.pricingCalculationVersion, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas, quoteFingerprint, sale: returnedSale };
-
-      if (!commit) return response;
+      if (!commit) {
+        const returnedSale = { id: null, committed: false, createdAt: committedAt, committedAt, currency: "GHS", paymentMethod: payload.paymentMethod, createdBy, items, subtotalPesewas: taxBreakdown.subtotalPesewas, netAmountPesewas: taxBreakdown.netAmountPesewas, grossAmountPesewas: taxBreakdown.grossAmountPesewas, pricingBasis: taxBreakdown.pricingBasis, pricingCalculationVersion: taxBreakdown.pricingCalculationVersion, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas, quoteFingerprint };
+        return { saleId: null, committed: false, committedAt, currency: "GHS", paymentMethod: payload.paymentMethod, createdBy, items, subtotalPesewas: taxBreakdown.subtotalPesewas, netAmountPesewas: taxBreakdown.netAmountPesewas, grossAmountPesewas: taxBreakdown.grossAmountPesewas, pricingBasis: taxBreakdown.pricingBasis, pricingCalculationVersion: taxBreakdown.pricingCalculationVersion, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas, quoteFingerprint, sale: returnedSale };
+      }
       if (payload.expectedQuoteFingerprint !== quoteFingerprint) fail("failed-precondition", "Prices or taxes changed after the checkout quote. Review the updated server totals and confirm again.");
+      const payment = validatePaymentDetails({ method: payload.paymentMethod, payment: payload.payment, totalAmountPesewas: taxBreakdown.totalAmountPesewas, fail, allowLegacyOmission: true });
+      const returnedSale = { id: saleRef.id, committed: true, createdAt: committedAt, committedAt, currency: "GHS", paymentMethod: payload.paymentMethod, ...(payment ? { payment } : {}), createdBy, items, subtotalPesewas: taxBreakdown.subtotalPesewas, netAmountPesewas: taxBreakdown.netAmountPesewas, grossAmountPesewas: taxBreakdown.grossAmountPesewas, pricingBasis: taxBreakdown.pricingBasis, pricingCalculationVersion: taxBreakdown.pricingCalculationVersion, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas, quoteFingerprint };
+      const response = { saleId: saleRef.id, committed: true, committedAt, currency: "GHS", paymentMethod: payload.paymentMethod, ...(payment ? { payment } : {}), createdBy, items, subtotalPesewas: taxBreakdown.subtotalPesewas, netAmountPesewas: taxBreakdown.netAmountPesewas, grossAmountPesewas: taxBreakdown.grossAmountPesewas, pricingBasis: taxBreakdown.pricingBasis, pricingCalculationVersion: taxBreakdown.pricingCalculationVersion, taxBreakdown, totalAmountPesewas: taxBreakdown.totalAmountPesewas, quoteFingerprint, sale: returnedSale };
 
       productUpdates.forEach((entry) => transaction.update(entry.productRef, { quantity: entry.quantity, sellableQuantity: entry.sellableQuantity, updatedAt: FieldValue.serverTimestamp(), updatedBy: uid }));
       allocationWrites.forEach(({ productId, entry }) => {

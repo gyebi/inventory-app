@@ -11,6 +11,7 @@ import { logAppError, toUserMessage } from "../utils/errorUtils.js";
 import { hasPermission } from "../services/authService.js";
 import { fetchPrinterBridgeStatus } from "../services/printerBridgeService.js";
 import { LEGACY_SALE_PAYMENT_METHODS } from "../services/legacySalePayment.js";
+import { paymentForSubmission, paymentPreview } from "../services/posPayment.js";
 import { buildProvisionalCartLine, supportsProvisionalSaleDetails } from "../services/provisionalSaleContract.mjs";
 import { sortProductsForPresentation } from "../utils/presentationSort.js";
 
@@ -22,6 +23,7 @@ let saleCart = [];
 let selectedProductId = "";
 let selectedSaleUnit = "bulk";
 let selectedSalePaymentMethod = "Cash";
+let paymentDraft = { cashReceived: "", momoAmount: "" };
 let posPrinterStatus = { checked: false, loading: false, ready: null, message: "" };
 let saleSubmissionInFlight = false;
 let pendingCheckoutQuote = null;
@@ -404,7 +406,13 @@ function renderSales(error = "") {
       provisionalOpeningStock: true, provisionalDetails: payload.details,
       provisionalExpectedRevision: payload.expectedRevision
     }] : [];
-    selectedSalePaymentMethod = ({ cash: "Cash", mobile_money: "MoMo", card: "Card" })[payload.paymentMethod] || "Cash";
+    selectedSalePaymentMethod = ({ cash: "Cash", mobile_money: "MoMo", cash_mobile_money: "Cash + MoMo", card: "Card" })[payload.paymentMethod] || "Cash";
+    if (payload.payment) {
+      paymentDraft = {
+        cashReceived: Number.isSafeInteger(payload.payment.cashReceivedPesewas) ? String(payload.payment.cashReceivedPesewas / 100) : "",
+        momoAmount: Number.isSafeInteger(payload.payment.momoAppliedPesewas) ? String(payload.payment.momoAppliedPesewas / 100) : ""
+      };
+    }
   }
 
   if (state.products.length === 0) {
@@ -765,7 +773,46 @@ function filterSaleProducts(query = "") {
 function setSalePaymentMethod(method) {
   if (basketIsLocked()) return;
   selectedSalePaymentMethod = method;
+  paymentDraft = { cashReceived: "", momoAmount: "" };
   renderSales();
+}
+
+function payablePesewas(confirmation) {
+  if (confirmation?.coordinatedBasket) return Math.round((Number(confirmation.completedAmount || 0) + Number(confirmation.remainingAmount || 0)) * 100);
+  return Number(confirmation?.sale?.totalAmountPesewas) || Math.round(Number(confirmation?.sale?.totalAmount || 0) * 100);
+}
+
+function paymentFields(totalPesewas) {
+  if (selectedSalePaymentMethod === "MoMo") return `<div class="sale-payment-details"><strong>Payments</strong><span>Confirmed MoMo <b>${app.formatReceiptCurrency(totalPesewas / 100)}</b></span></div>`;
+  if (selectedSalePaymentMethod === "Card") return "";
+  const split = selectedSalePaymentMethod === "Cash + MoMo";
+  return `<div class="sale-payment-details">
+    <strong>Payments</strong>
+    ${split ? `<label for="paymentMomoAmount">Confirmed MoMo amount (GHS)</label><input id="paymentMomoAmount" type="number" inputmode="decimal" min="0" step="0.01" value="${escapeHtml(paymentDraft.momoAmount)}" oninput="updatePaymentPreview()">` : ""}
+    <label for="paymentCashReceived">Cash received (GHS)</label><div class="sale-payment-input"><input id="paymentCashReceived" type="number" inputmode="decimal" min="0" step="0.01" value="${escapeHtml(paymentDraft.cashReceived)}" oninput="updatePaymentPreview()"><button type="button" onclick="setExactCash()">Exact cash</button></div>
+    <p id="paymentPreview" class="field-hint" aria-live="polite"></p>
+  </div>`;
+}
+
+function setExactCash() {
+  const total = payablePesewas(pendingCheckoutQuote);
+  const momo = /** @type {HTMLInputElement|null} */ (document.getElementById("paymentMomoAmount"));
+  const received = /** @type {HTMLInputElement|null} */ (document.getElementById("paymentCashReceived"));
+  const momoPesewas = momo?.value ? Math.round(Number(momo.value) * 100) : 0;
+  if (received) received.value = String(Math.max(0, total - momoPesewas) / 100);
+  updatePaymentPreview();
+}
+
+function updatePaymentPreview() {
+  const total = payablePesewas(pendingCheckoutQuote);
+  const cashReceived = /** @type {HTMLInputElement|null} */ (document.getElementById("paymentCashReceived"))?.value || "";
+  const momoAmount = /** @type {HTMLInputElement|null} */ (document.getElementById("paymentMomoAmount"))?.value || "";
+  paymentDraft = { cashReceived, momoAmount };
+  const preview = paymentPreview(selectedSalePaymentMethod, paymentDraft, total);
+  const destination = document.getElementById("paymentPreview");
+  if (!destination) return;
+  if (!preview.valid) { destination.textContent = "Enter the confirmed amounts that cover the final payable total."; return; }
+  destination.textContent = `Cash due: ${app.formatReceiptCurrency(preview.cashDuePesewas / 100)} · Change: ${app.formatReceiptCurrency(preview.changeGivenPesewas / 100)}`;
 }
 
 async function confirmSale() {
@@ -806,17 +853,21 @@ async function confirmSale() {
       </div>
     ` : confirmation.coordinatedBasket ? `<strong>Combined payable total <b>${app.formatReceiptCurrency(combinedTotal)}</b></strong><small>One confirmation records the preflighted component sales in order. A single customer printout is available only after every component is saved.</small>` : `<strong>${app.formatReceiptCurrency(getCartTotal())}</strong>`;
     const authorizesEnteredPrice = confirmation.mayAuthorizeEnteredPrices === true || confirmation.groups?.some((group) => group.mayAuthorizeEnteredPrices === true);
+    const payable = payablePesewas(confirmation);
+    if (selectedSalePaymentMethod === "Cash" && !paymentDraft.cashReceived) paymentDraft.cashReceived = String(payable / 100);
     app.openModal(`
     <section class="sale-confirmation">
       <p class="jyaano-eyebrow">Checkout confirmation</p>
       <h3>Complete this sale?</h3>
       <p>${saleCart.length} line item${saleCart.length === 1 ? "" : "s"} · ${selectedSalePaymentMethod}</p>
       ${authoritativeTotals}
+      ${paymentFields(payable)}
       ${authorizesEnteredPrice ? "<p class=\"field-hint\"><strong>Completing this sale will approve the entered selling price.</strong></p>" : ""}
       <small>Confirm once to record the sale. Receipt delivery is selected after the completed sale.</small>
       <div><button id="confirmSaleButton" class="sale-complete-button" type="button" onclick="recordSale()">Confirm & complete</button></div>
     </section>
-  `);
+    `);
+    updatePaymentPreview();
   } catch (error) {
     pendingCheckoutQuote = null;
     logAppError("Checkout quote failed", error);
@@ -841,8 +892,11 @@ async function recordSale() {
     saleSubmissionInFlight = true;
     setSaleProcessing(true);
     document.getElementById("confirmSaleButton")?.setAttribute("disabled", "disabled");
+    const payment = paymentForSubmission(selectedSalePaymentMethod, paymentDraft, payablePesewas(pendingCheckoutQuote));
     if (pendingCheckoutQuote?.coordinatedBasket) {
-      const attempt = await submitCoordinatedBasket(saleCart, selectedSalePaymentMethod);
+      // Persist the one basket-level payment before any component is submitted.
+      await quoteCoordinatedBasket(saleCart, selectedSalePaymentMethod, payment);
+      const attempt = await submitCoordinatedBasket(saleCart, selectedSalePaymentMethod, payment);
       const combined = buildCombinedReceipt(attempt);
       if (!combined) {
         pendingCheckoutQuote = { coordinatedBasket: true, ...attempt.response };
@@ -862,8 +916,8 @@ async function recordSale() {
       return;
     }
     const sale = pendingCheckoutQuote?.legacy
-      ? await submitLegacyCheckout({ cartItems: saleCart, paymentMethod: selectedSalePaymentMethod, expectedQuoteFingerprint: pendingCheckoutQuote.quoteFingerprint })
-      : await createSale(saleCart, selectedSalePaymentMethod, pendingCheckoutQuote?.quoteFingerprint || "", pendingCheckoutQuote?.openingStock === true, pendingCheckoutQuote?.provisionalOpeningStock === true, pendingCheckoutQuote?.mayAuthorizeEnteredPrices === true);
+      ? await submitLegacyCheckout({ cartItems: saleCart, paymentMethod: selectedSalePaymentMethod, payment, expectedQuoteFingerprint: pendingCheckoutQuote.quoteFingerprint })
+      : await createSale(saleCart, selectedSalePaymentMethod, payment, pendingCheckoutQuote?.quoteFingerprint || "", pendingCheckoutQuote?.openingStock === true, pendingCheckoutQuote?.provisionalOpeningStock === true, pendingCheckoutQuote?.mayAuthorizeEnteredPrices === true);
 
     if (!state.sales.some((entry) => entry.id === sale.id)) state.sales.push(sale);
     app.saveState();
@@ -913,6 +967,8 @@ globalWindow.addSaleCartItem = addSaleCartItem;
 globalWindow.initializeSelectedSalePrice = initializeSelectedSalePrice;
 globalWindow.removeSaleCartItem = removeSaleCartItem;
 globalWindow.adjustSaleCartItem = adjustSaleCartItem;
+globalWindow.setExactCash = setExactCash;
+globalWindow.updatePaymentPreview = updatePaymentPreview;
 globalWindow.selectSaleProduct = selectSaleProduct;
 globalWindow.filterSaleProducts = filterSaleProducts;
 globalWindow.setSalePaymentMethod = setSalePaymentMethod;
