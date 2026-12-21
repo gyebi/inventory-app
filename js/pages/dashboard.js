@@ -13,6 +13,8 @@ import { canAccessReportAction } from "../utils/hubNavigation.js";
 import { getWeeklyStocktakingAlert } from "../utils/weeklyStocktakingSchedule.js";
 import { sortProductsForPresentation } from "../utils/presentationSort.js";
 import { getReportSaleProfit } from "../services/reportProfit.js";
+import { fetchEndOfDaySalesReport, ghanaBusinessDate } from "../services/endOfDaySalesReportService.js";
+import { printTillSummary } from "../services/endOfDaySalesPrintService.js";
 
 const app = /** @type {any} */ (window).app;
 const {
@@ -39,6 +41,7 @@ const dateFilterReportTypes = new Set([
 
 const reportDateFilters = {};
 const reportSalesPersonFilters = {};
+const endOfDayReportState = { businessDate: ghanaBusinessDate(), report: null };
 
 function renderDashboard() {
   ensureStockState();
@@ -238,6 +241,7 @@ function renderReportsPage() {
       ${renderReportCard("reorder", "🔁", "Reorder Report", "Highlight products that need replenishment")}
       ${renderReportCard("salesByProduct", "🛒", "Sales by Product Report", "Summarize sales grouped by product")}
       ${renderReportCard("salesPeriods", "🗓️", "Daily/Weekly/Monthly Sales", "Compare sales across time periods")}
+      ${renderReportCard("endOfDaySales", "🧾", "End of Day Sales", "Ghana-day payment and cashier summary")}
       ${renderReportCard("profit", "💰", "Sales Report by Sales Person", "Review sales grouped by cashier")}
       ${renderReportCard("stockMovement", "📈", "Stock Movement Report", "Track stock in and stock out")}
       ${renderReportCard("batchStock", "🧺", "Batch Stock Report", "Review every batch with cost and remaining stock")}
@@ -263,6 +267,10 @@ function showDashboardDetails(type) {
     return false;
   }
 
+  if (type === "endOfDaySales") {
+    showEndOfDaySalesReport();
+    return true;
+  }
   const report = buildReport(type);
 
   openModal(`
@@ -279,6 +287,70 @@ function showDashboardDetails(type) {
     </div>
   `);
   return true;
+}
+
+function reportMoney(pesewas) {
+  return `GH₵${(Number(pesewas || 0) / 100).toFixed(2)}`;
+}
+
+function renderEodTotals(totals = {}) {
+  const other = Object.entries(totals.other || {}).sort(([a], [b]) => a.localeCompare(b));
+  return `<div class="report-summary-grid">
+    <div><strong>Cash</strong><span>${reportMoney(totals.cashPesewas)}</span></div>
+    <div><strong>MoMo</strong><span>${reportMoney(totals.momoPesewas)}</span></div>
+    <div><strong>Card</strong><span>${reportMoney(totals.cardPesewas)}</span></div>
+    ${other.map(([method, amount]) => `<div><strong>${escapeHtml(method)}</strong><span>${reportMoney(amount)}</span></div>`).join("")}
+    <div><strong>Unclassified</strong><span>${reportMoney(totals.unclassifiedPesewas)}</span></div>
+    <div><strong>Total Sales</strong><span>${reportMoney(totals.salesTotalPesewas)}</span></div>
+  </div>`;
+}
+
+function renderEodCashierRows(rows = []) {
+  if (!rows.length) return `<p>No completed sales for this Ghana business day.</p>`;
+  return `<div class="table-responsive"><table><thead><tr><th>Cashier</th><th>Cash</th><th>MoMo</th><th>Card</th><th>Unclassified</th><th>Sales total</th></tr></thead><tbody>${rows.map((row) => `<tr><td>${escapeHtml(row.name || "Unknown cashier")}</td><td>${reportMoney(row.cashPesewas)}</td><td>${reportMoney(row.momoPesewas)}</td><td>${reportMoney(row.cardPesewas)}</td><td>${reportMoney(row.unclassifiedPesewas)}</td><td>${reportMoney(row.salesTotalPesewas)}</td></tr>`).join("")}</tbody></table></div>`;
+}
+
+function renderEodExceptions(report) {
+  const partial = report.partialBaskets || [];
+  const ambiguous = report.ambiguousRecords || [];
+  if (!partial.length && !ambiguous.length) return "";
+  return `<section class="report-exceptions"><h4>Needs review</h4>${partial.length ? `<p>${partial.length} partial or uncertain coordinated basket${partial.length === 1 ? " is" : "s are"} excluded from completed totals.</p><ul>${partial.map((entry) => `<li>${escapeHtml(entry.id)} — ${escapeHtml(entry.status || "unknown")}</li>`).join("")}</ul>` : ""}${ambiguous.length ? `<p>${ambiguous.length} historical/ambiguous record${ambiguous.length === 1 ? " is" : "s are"} shown as Unclassified or excluded where it cannot be allocated safely.</p><ul>${ambiguous.map((entry) => `<li>${escapeHtml(entry.id)} — ${escapeHtml(entry.reason)}</li>`).join("")}</ul>` : ""}</section>`;
+}
+
+function manualReconciliationBlanks() {
+  return `<section class="eod-reconciliation"><h4>Manual cash reconciliation</h4><p>Cash Count Owner: ______________________________</p><p>Opening float: _________________________________</p><p>Other cash in/out: _____________________________</p><p>Expected drawer cash: __________________________</p><p>Actual cash counted: ___________________________</p><p>Shortage / overage: ____________________________</p><p>Explanation: ___________________________________</p><p>________________________________________________</p></section>`;
+}
+
+async function showEndOfDaySalesReport() {
+  const businessDate = endOfDayReportState.businessDate || ghanaBusinessDate();
+  openModal(`<div class="dashboard-modal"><h3>End of Day Sales</h3><p>Loading the Ghana business-day report…</p></div>`);
+  try {
+    const report = /** @type {any} */ (await fetchEndOfDaySalesReport(businessDate));
+    endOfDayReportState.report = report;
+    endOfDayReportState.businessDate = report.businessDate;
+    openModal(`<div class="dashboard-modal printable-report eod-sales-report"><h3>End of Day Sales</h3><p class="report-subtitle">Ghana business date — ${escapeHtml(report.businessDate)} (Africa/Accra)</p><div class="report-filter-row"><label><span>Business date</span><input id="endOfDayBusinessDate" type="date" value="${escapeHtml(report.businessDate)}" max="${ghanaBusinessDate()}" onchange="updateEndOfDaySalesDate(this.value)"></label></div>${renderEodTotals(report.totals)}<h4>By cashier</h4>${renderEodCashierRows(report.cashiers)}${renderEodExceptions(report)}${manualReconciliationBlanks()}<div class="report-actions"><button type="button" onclick="printEndOfDayTillSummary()">Print till summary (MPT-II)</button><button type="button" onclick="printModalReport()">Print detailed report / Save as PDF</button><button type="button" onclick="closeModal()">Close</button></div></div>`);
+  } catch (error) {
+    console.error("Unable to load End of Day Sales report", error);
+    openModal(`<div class="dashboard-modal"><h3>End of Day Sales</h3><p>Unable to load this report. ${escapeHtml(error?.message || "Try again after reconnecting.")}</p><button type="button" onclick="closeModal()">Close</button></div>`);
+  }
+}
+
+function updateEndOfDaySalesDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value > ghanaBusinessDate()) return;
+  endOfDayReportState.businessDate = value;
+  showEndOfDaySalesReport();
+}
+
+async function printEndOfDayTillSummary() {
+  const report = endOfDayReportState.report;
+  if (!report) return;
+  try {
+    await printTillSummary(report, { shopName: state.settings?.businessName || state.settings?.shopName || "Jyaano" });
+    alert("Till-summary print job submitted. Confirm that the 58 mm slip printed.");
+  } catch (error) {
+    console.error("End of day till summary print failed", error);
+    alert(`Unable to print the till summary (${error?.code || "print-job-failed"}).\n\n${error?.message || "Use Print detailed report / Save as PDF instead."}`);
+  }
 }
 
 function renderReportDateFilters(type) {
@@ -1407,6 +1479,9 @@ function escapeHtml(value) {
 Object.assign(window, {
   renderDashboard,
   showDashboardDetails,
+  showEndOfDaySalesReport,
+  updateEndOfDaySalesDate,
+  printEndOfDayTillSummary,
   updateReportDateFilter,
   updateReportSalesPersonFilter,
   clearReportFilters

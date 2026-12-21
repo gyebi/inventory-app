@@ -15,6 +15,7 @@ const { createLegacyPriceInitializationService } = require("./services/legacyPri
 const { createLegacyPackagingReviewService } = require("./services/legacyPackagingReviewService");
 const { createCoordinatedLegacySaleService } = require("./services/coordinatedLegacySaleService");
 const { createBasketCoordinatorService } = require("./services/basketCoordinatorService");
+const { createEndOfDaySalesReportService } = require("./services/endOfDaySalesReportService");
 
 initializeApp();
 
@@ -35,6 +36,7 @@ const basketCoordinatorService = createBasketCoordinatorService({
   db, FieldValue, HttpsError, legacyService: coordinatedLegacySaleService,
   openingStockService
 });
+const endOfDaySalesReportService = createEndOfDaySalesReportService({ db, HttpsError });
 
 function normalizeEmail(value) {
   return String(value || "").trim().toLowerCase();
@@ -482,6 +484,12 @@ exports.submitProvisionalOpeningStockSale = onCall(
 exports.quoteBasketCheckout = onCall(
   { cors: ALLOWED_ORIGINS },
   async (request) => basketCoordinatorService.quoteBasketCheckout(request)
+);
+// Server-owned coordinated baskets must be projected here so reports do not
+// double-count durable component sales in the browser.
+exports.getEndOfDaySalesReport = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => endOfDaySalesReportService.getEndOfDaySalesReport(request)
 );
 exports.submitLegacySale = onCall(
   { cors: ALLOWED_ORIGINS },
