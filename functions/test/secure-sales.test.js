@@ -216,3 +216,21 @@ test("returns a taxed server quote with immutable unit labels and rejects stale 
   await reject(() => secureSales.submitSecureSale(request({ idempotencyKey: "sale-request-withholding-0001", items: [{ productId: "water", quantity: 1, unit: "bulk" }], expectedQuoteFingerprint: postTaxQuote.quoteFingerprint })), "failed-precondition");
   assert.equal([...db.documents.keys()].some((key) => key.startsWith("sales/")), false);
 });
+
+test("persists exact cash, MoMo, and split payment details from the final server total", async () => {
+  const { db, service: secureSales } = service();
+  const quote = await secureSales.quoteSecureSale({ auth: { uid: "sales-user" }, data: { items: [{ productId: "water", quantity: 1, unit: "bulk" }], paymentMethod: "cash_mobile_money" } });
+  assert.equal(quote.totalAmountPesewas, 7200);
+  const response = await secureSales.submitSecureSale({ auth: { uid: "sales-user" }, data: {
+    idempotencyKey: "split-payment-request-0001", items: [{ productId: "water", quantity: 1, unit: "bulk" }], paymentMethod: "cash_mobile_money",
+    payment: { momoAmountPesewas: 5000, cashReceivedPesewas: 2500 }, expectedQuoteFingerprint: quote.quoteFingerprint
+  } });
+  assert.deepEqual(response.sale.payment, { schemaVersion: 1, method: "cash_mobile_money", cashAppliedPesewas: 2200, momoAppliedPesewas: 5000, cashReceivedPesewas: 2500, changeGivenPesewas: 300, totalPaidPesewas: 7200 });
+  assert.deepEqual(db.documents.get(`sales/${response.saleId}`).payment, response.sale.payment);
+  const underpaid = service().service;
+  const underpaidQuote = await underpaid.quoteSecureSale({ auth: { uid: "sales-user" }, data: { items: [{ productId: "water", quantity: 1, unit: "base" }], paymentMethod: "cash" } });
+  await reject(() => underpaid.submitSecureSale({ auth: { uid: "sales-user" }, data: {
+    idempotencyKey: "underpaid-payment-request", items: [{ productId: "water", quantity: 1, unit: "base" }], paymentMethod: "cash",
+    payment: { momoAmountPesewas: 0, cashReceivedPesewas: 1 }, expectedQuoteFingerprint: underpaidQuote.quoteFingerprint
+  } }), "failed-precondition");
+});

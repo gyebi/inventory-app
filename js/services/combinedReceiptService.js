@@ -43,6 +43,9 @@ export function buildCombinedReceipt(attempt) {
     // This is a display-only receipt snapshot, not an accounting sale or new ID.
     id: components.map((sale) => sale.id).filter(Boolean).join(", "), createdAt: components[components.length - 1]?.createdAt,
     createdBy: components[0]?.createdBy, items,
+    // The coordinator owns one customer payment for the entire basket.  Do
+    // not copy it onto component sales: a partial basket must never look paid.
+    ...(attempt?.response?.payment ? { payment: attempt.response.payment, paymentMethod: attempt.response.paymentMethod } : {}),
     ...(totalAmountPesewas === null ? { totalAmount: 0 } : { totalAmountPesewas, totalAmount: totalAmountPesewas / 100 })
   };
 }

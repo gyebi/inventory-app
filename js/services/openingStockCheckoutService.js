@@ -41,7 +41,7 @@ export async function quoteOpeningStockCheckout({ cartItems, paymentMethod }) {
   try {
     const result = await httpsCallable(functions, "quoteOpeningStockSale")({
       items: cartItems.map((item) => ({ productId: item.productId, quantity: item.quantity, unit: item.saleUnit || item.unit })),
-      paymentMethod: ({ Cash: "cash", MoMo: "mobile_money", Card: "card" })[paymentMethod] || String(paymentMethod || "").toLowerCase()
+      paymentMethod: ({ Cash: "cash", MoMo: "mobile_money", "Cash + MoMo": "cash_mobile_money", Card: "card" })[paymentMethod] || String(paymentMethod || "").toLowerCase()
     });
     const response = /** @type {any} */ (result.data || {});
     if (!response.quoteFingerprint || !response.sale) throw new Error("The opening-stock quote was incomplete.");
@@ -51,13 +51,14 @@ export async function quoteOpeningStockCheckout({ cartItems, paymentMethod }) {
   }
 }
 
-export async function submitOpeningStockCheckout({ cartItems, paymentMethod, expectedQuoteFingerprint }) {
+export async function submitOpeningStockCheckout({ cartItems, paymentMethod, payment, expectedQuoteFingerprint }) {
   const user = getCurrentUser();
   const actorId = String(user?.uid || user?.id || user?.username || "").trim();
   if (!actorId) throw createAppError("Sign in before completing a sale.", { code: "unauthenticated", source: ERROR_FLAGS.SOURCE_AUTH });
   const payload = {
     items: cartItems.map((item) => ({ productId: item.productId, quantity: item.quantity, unit: item.saleUnit || item.unit })),
-    paymentMethod: ({ Cash: "cash", MoMo: "mobile_money", Card: "card" })[paymentMethod] || String(paymentMethod || "").toLowerCase(),
+    paymentMethod: ({ Cash: "cash", MoMo: "mobile_money", "Cash + MoMo": "cash_mobile_money", Card: "card" })[paymentMethod] || String(paymentMethod || "").toLowerCase(),
+    payment,
     expectedQuoteFingerprint
   };
   const payloadJson = JSON.stringify(payload);

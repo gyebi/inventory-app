@@ -37,17 +37,17 @@ export async function quoteProvisionalOpeningStockCheckout({ cartItems, paymentM
     return (await httpsCallable(functions, "quoteProvisionalOpeningStockSale")({
       items: cartItems.map((item) => ({ productId: item.productId, quantity: item.quantity,
         details: item.provisionalDetails, expectedRevision: item.provisionalExpectedRevision })),
-      paymentMethod: ({ Cash: "cash", MoMo: "mobile_money", Card: "card" })[paymentMethod] || String(paymentMethod || "").toLowerCase()
+      paymentMethod: ({ Cash: "cash", MoMo: "mobile_money", "Cash + MoMo": "cash_mobile_money", Card: "card" })[paymentMethod] || String(paymentMethod || "").toLowerCase()
     })).data;
   } catch (error) { throw appError(error); }
 }
 
-export async function submitProvisionalOpeningStockCheckout({ cartItems, paymentMethod, expectedQuoteFingerprint, authorizeEnteredPrices = false }) {
+export async function submitProvisionalOpeningStockCheckout({ cartItems, paymentMethod, payment, expectedQuoteFingerprint, authorizeEnteredPrices = false }) {
   const actorId = String(getCurrentUser()?.uid || getCurrentUser()?.id || "").trim();
   if (!actorId) throw createAppError("Sign in before completing a sale.", { code: "unauthenticated", source: ERROR_FLAGS.SOURCE_AUTH });
   const payload = { items: cartItems.map((item) => ({ productId: item.productId, quantity: item.quantity,
     details: item.provisionalDetails, expectedRevision: item.provisionalExpectedRevision })), expectedQuoteFingerprint,
-    paymentMethod: ({ Cash: "cash", MoMo: "mobile_money", Card: "card" })[paymentMethod] || String(paymentMethod || "").toLowerCase(),
+    paymentMethod: ({ Cash: "cash", MoMo: "mobile_money", "Cash + MoMo": "cash_mobile_money", Card: "card" })[paymentMethod] || String(paymentMethod || "").toLowerCase(), payment,
     ...(authorizeEnteredPrices === true ? { authorizeEnteredPrices: true } : {}) };
   const payloadJson = JSON.stringify(payload);
   let attempt = currentAttempt();

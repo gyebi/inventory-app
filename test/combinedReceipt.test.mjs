@@ -89,6 +89,21 @@ test("combined receipts show only their nonempty section while ordinary receipts
   assert.doesNotMatch(ordinary, /Sale references:/);
 });
 
+test("receipt prints saved split payment once and historical receipts do not invent tender or change", () => {
+  const sale = { id: "SEC-payment", createdAt: "2026-12-20T10:00:00Z", paymentMethod: "Cash + MoMo", totalAmountPesewas: 8500, taxBreakdown: { enabled: false }, items: [], payment: { schemaVersion: 1, method: "cash_mobile_money", cashAppliedPesewas: 3500, momoAppliedPesewas: 5000, cashReceivedPesewas: 4000, changeGivenPesewas: 500, totalPaidPesewas: 8500 } };
+  const text = receiptContent.buildReceiptText(sale, { paperWidthMm: 58 });
+  assert.match(text, /Payments/);
+  assert.match(text, /Cash\s+GHS 35\.00/);
+  assert.match(text, /MoMo\s+GHS 50\.00/);
+  assert.match(text, /Total Paid\s+GHS 85\.00/);
+  assert.match(text, /Cash Received\s+GHS 40\.00/);
+  assert.match(text, /Used towards this\s+order\s+GHS 35\.00/);
+  assert.match(text, /Change\s+GHS 5\.00/);
+  const legacy = receiptContent.buildReceiptText({ id: "OLD-1", paymentMethod: "Cash", totalAmount: 85, taxBreakdown: { enabled: false }, items: [] });
+  assert.match(legacy, /Recorded method\s+Cash/);
+  assert.doesNotMatch(legacy, /Cash Received|Used towards this order|Change/);
+});
+
 test("combined exclusive snapshots keep their saved tax treatment", () => {
   const attempt = savedAttempt();
   for (const group of attempt.response.groups) {

@@ -4,17 +4,17 @@ import { getCurrentUser } from "./authService.js";
 import { createAppError, ERROR_FLAGS } from "../utils/errorUtils.js";
 
 const STORAGE_KEY = "jyaano_legacy_checkout_attempt";
-const PAYMENT = { Cash: "cash", MoMo: "mobile_money", Card: "card" };
+const PAYMENT = { Cash: "cash", MoMo: "mobile_money", "Cash + MoMo": "cash_mobile_money", Card: "card" };
 const transient = (error) => ["unavailable", "deadline-exceeded", "resource-exhausted", "network-request-failed"].includes(String(error?.code || "").replace("functions/", ""));
 const load = () => { try { const value = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null"); return value && typeof value === "object" ? value : null; } catch { return null; } };
 const save = (value) => { localStorage.setItem(STORAGE_KEY, JSON.stringify(value)); return value; };
 const key = () => `legacy-${crypto.randomUUID().replaceAll("-", "")}`;
 
 export function getUnresolvedLegacyCheckout() { return load()?.outcome === "unknown" ? load() : null; }
-export async function submitLegacyCheckout({ cartItems, paymentMethod, expectedQuoteFingerprint }) {
+export async function submitLegacyCheckout({ cartItems, paymentMethod, payment, expectedQuoteFingerprint }) {
   const actorId = String(getCurrentUser()?.uid || getCurrentUser()?.id || "").trim();
   if (!actorId) throw createAppError("Sign in before completing a sale.", { code: "unauthenticated", source: ERROR_FLAGS.SOURCE_AUTH });
-  const payload = { items: cartItems.map((item) => ({ productId: item.productId, quantity: item.quantity, unit: item.saleUnit || item.unit || "base" })), paymentMethod: PAYMENT[paymentMethod] || String(paymentMethod || "").toLowerCase(), expectedQuoteFingerprint };
+  const payload = { items: cartItems.map((item) => ({ productId: item.productId, quantity: item.quantity, unit: item.saleUnit || item.unit || "base" })), paymentMethod: PAYMENT[paymentMethod] || String(paymentMethod || "").toLowerCase(), payment, expectedQuoteFingerprint };
   const payloadJson = JSON.stringify(payload);
   let attempt = load();
   // A lost response may already have committed. Its exact payload/key is the
