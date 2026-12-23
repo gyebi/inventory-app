@@ -4,7 +4,7 @@ import { createSale, getCheckoutConfirmation } from "../services/salesService.js
 import { getUnresolvedSecureCheckout } from "../services/secureCheckoutService.js";
 import { getUnresolvedOpeningStockCheckout } from "../services/openingStockCheckoutService.js";
 import { checkProvisionalOpeningStockEligibility, getUnresolvedProvisionalOpeningStockCheckout } from "../services/provisionalOpeningStockCheckoutService.js";
-import { buildCombinedReceipt, clearSavedCoordinatedBasket, discoverCoordinatedBaskets, getSavedCoordinatedBasket, quoteBasketCheckout, quoteCoordinatedBasket, submitCoordinatedBasket } from "../services/basketCoordinatorService.js";
+import { buildCombinedReceipt, cancelCoordinatedBasket, clearSavedCoordinatedBasket, confirmCoordinatedBasketPayment, discoverCoordinatedBaskets, getSavedCoordinatedBasket, quoteBasketCheckout, quoteCoordinatedBasket, submitCoordinatedBasket } from "../services/basketCoordinatorService.js";
 import { getUnresolvedLegacyCheckout, submitLegacyCheckout } from "../services/legacyCheckoutService.js";
 import { checkLegacyPosPrice, initializeLegacyProductPrice } from "../services/legacyPriceInitializationService.js";
 import { logAppError, toUserMessage } from "../utils/errorUtils.js";
@@ -393,7 +393,7 @@ function renderSales(error = "") {
   // An uncertain callable response can still have committed. Restore its exact
   // persisted request after a refresh so the cashier can only retry that key.
   if (unresolvedCheckout && saleCart.length === 0) {
-    const payload = unresolvedCheckout.payloadJson ? JSON.parse(unresolvedCheckout.payloadJson) : { items: coordinatedAttempt?.cart || coordinatedAttempt?.response?.groups?.flatMap((group) => group.items || []) || [], paymentMethod: coordinatedAttempt?.paymentMethod };
+    const payload = unresolvedCheckout.payloadJson ? JSON.parse(unresolvedCheckout.payloadJson) : { items: coordinatedAttempt?.cart || coordinatedAttempt?.response?.items || coordinatedAttempt?.response?.groups?.flatMap((group) => group.items || []) || [], paymentMethod: coordinatedAttempt?.paymentMethod };
     saleCart = Array.isArray(payload.items) ? payload.items.map((item) => {
       const product = state.products.find((entry) => entry.id === item.productId);
       if (item.details) return { productId: item.productId, quantity: item.quantity, saleUnit: item.details.saleUnit,
@@ -473,6 +473,7 @@ function renderSales(error = "") {
 
     ${error ? `<div class="message error">${error}</div>` : ""}
     ${coordinatedRecoveryError ? `<div class="message error">${escapeHtml(coordinatedRecoveryError)}</div>` : ""}
+    ${coordinatedAttempt?.status === "completed" && buildCombinedReceipt(coordinatedAttempt) ? `<div class="message success">A completed coordinated receipt is available on this device. <button type="button" onclick="openRecoveredCoordinatedReceipt()">Open receipt again</button></div>` : ""}
     <div class="sr-only" aria-live="polite">${escapeHtml(salesNotice)}</div>
     ${unresolvedCheckout ? `<div class="message error">A server checkout is awaiting confirmation. Its cart cannot be changed. Use “Review & complete sale” to retry the same server request.</div>` : ""}
 
@@ -514,6 +515,7 @@ function renderSales(error = "") {
         </div>
         <div class="sale-checkout-total"><span>Cart total</span><strong>${window.app.formatReceiptCurrency(getCartTotal())}</strong></div>
         <button id="completeSaleButton" class="sale-complete-button" onclick="confirmSale()" ${saleCart.length ? "" : "disabled"}>${unresolvedCheckout ? "Resume saved checkout" : "Review & complete sale"}</button>
+        ${unresolvedCoordinatedAttempt?.response?.canCancel === true ? '<button id="cancelSavedCheckoutButton" type="button" onclick="cancelSavedCoordinatedCheckout()">Cancel saved checkout</button><small>Only cancel before submitting any component and after resolving any customer payment.</small>' : ""}
         <div class="sale-printer-status"><span class="${localPrinter && posPrinterStatus.ready === true ? "is-ready" : ""}">● ${printerMessage}</span>${canManagePrinter ? '<button type="button" onclick="navigate(\'printerSettings\')">Printer & reconnect</button>' : '<small>Printer settings are managed by authorized staff.</small>'}</div>
       </div>
     </div>
@@ -815,6 +817,35 @@ function updatePaymentPreview() {
   destination.textContent = `Cash due: ${app.formatReceiptCurrency(preview.cashDuePesewas / 100)} · Change: ${app.formatReceiptCurrency(preview.changeGivenPesewas / 100)}`;
 }
 
+function openRecoveredCoordinatedReceipt() {
+  const combined = buildCombinedReceipt(getSavedCoordinatedBasket());
+  if (!combined) { renderSales("The saved receipt is incomplete. Resume the exact checkout instead of creating a replacement sale."); return; }
+  const printerType = getSelectedPrinterType();
+  if (printerType === "android-rawbt") renderAndroidRawBtReceiptPage(combined);
+  else if (printerType === "mpt58") renderMptReceiptPage(combined);
+  else if (printerType === "web-serial") renderWebSerialReceiptPage(combined);
+  else renderReceiptPage(combined);
+}
+
+async function cancelSavedCoordinatedCheckout() {
+  const attempt = getSavedCoordinatedBasket();
+  if (!attempt?.response?.canCancel || saleSubmissionInFlight) return;
+  if (!window.confirm("Cancel this saved checkout? This is safe only when no component sale was submitted and any customer payment has been returned or was never taken.")) return;
+  try {
+    saleSubmissionInFlight = true;
+    const cancelled = await cancelCoordinatedBasket();
+    clearSavedCoordinatedBasket();
+    saleCart = [];
+    pendingCheckoutQuote = null;
+    app.closeModal();
+    renderSales(`Saved checkout ${cancelled.id} was cancelled before submission. No stock was deducted.`);
+  } catch (error) {
+    renderSales(toUserMessage(error, "This checkout could not be cancelled. Resume the exact saved checkout instead."));
+  } finally {
+    saleSubmissionInFlight = false;
+  }
+}
+
 async function confirmSale() {
   if (saleCart.length === 0) {
     renderSales("Add at least one product before completing the sale.");
@@ -826,12 +857,18 @@ async function confirmSale() {
     setSaleProcessing(true);
     // Do not infer the route from the cart or listeners. This read-only server
     // preflight is the authority for approval, count and provisional status.
-    const routing = await quoteBasketCheckout(saleCart, selectedSalePaymentMethod);
-    const coordinatorResult = routing.route === "coordinated" ? await quoteCoordinatedBasket(saleCart, selectedSalePaymentMethod) : null;
-    const resolvedRoute = coordinatorResult?.response?.route || routing.route;
-    const resolvedQuote = coordinatorResult?.response?.quote || routing.quote;
+    const savedCoordinator = getSavedCoordinatedBasket();
+    // Recovery never reconstitutes a quote from the mutable browser cart. The
+    // saved server response is shown as-is; Confirm later sends only attempt
+    // identity plus the payment confirmation.
+    const recoveredCoordinator = savedCoordinator && savedCoordinator.status !== "completed" && savedCoordinator.response?.groups?.length
+      ? savedCoordinator.response : null;
+    const routing = recoveredCoordinator ? null : await quoteBasketCheckout(saleCart, selectedSalePaymentMethod);
+    const coordinatorResult = routing?.route === "coordinated" ? await quoteCoordinatedBasket(saleCart, selectedSalePaymentMethod) : null;
+    const resolvedRoute = recoveredCoordinator ? "coordinated" : (coordinatorResult?.response?.route || routing?.route);
+    const resolvedQuote = coordinatorResult?.response?.quote || routing?.quote;
     const confirmation = /** @type {any} */ (resolvedRoute === "coordinated"
-      ? { coordinatedBasket: true, ...coordinatorResult.response }
+      ? { coordinatedBasket: true, ...(recoveredCoordinator || coordinatorResult.response) }
       : resolvedRoute === "legacy"
         ? { legacy: true, ...resolvedQuote }
         : resolvedRoute === "opening"
@@ -864,7 +901,7 @@ async function confirmSale() {
       ${paymentFields(payable)}
       ${authorizesEnteredPrice ? "<p class=\"field-hint\"><strong>Completing this sale will approve the entered selling price.</strong></p>" : ""}
       <small>Confirm once to record the sale. Receipt delivery is selected after the completed sale.</small>
-      <div><button id="confirmSaleButton" class="sale-complete-button" type="button" onclick="recordSale()">Confirm & complete</button></div>
+      <div><button id="confirmSaleButton" class="sale-complete-button" type="button" onclick="recordSale()">Confirm & complete</button>${confirmation.coordinatedBasket && confirmation.canCancel === true ? '<button id="cancelQuotedCheckoutButton" type="button" onclick="cancelSavedCoordinatedCheckout()">Cancel saved checkout</button>' : ""}</div>
     </section>
     `);
     updatePaymentPreview();
@@ -894,9 +931,11 @@ async function recordSale() {
     document.getElementById("confirmSaleButton")?.setAttribute("disabled", "disabled");
     const payment = paymentForSubmission(selectedSalePaymentMethod, paymentDraft, payablePesewas(pendingCheckoutQuote));
     if (pendingCheckoutQuote?.coordinatedBasket) {
-      // Persist the one basket-level payment before any component is submitted.
-      await quoteCoordinatedBasket(saleCart, selectedSalePaymentMethod, payment);
-      const attempt = await submitCoordinatedBasket(saleCart, selectedSalePaymentMethod, payment);
+      // Payment confirmation and component submission are intentionally
+      // separate. The latter carries no browser cart/payment data: the saved
+      // server attempt is the only authoritative submission payload.
+      await confirmCoordinatedBasketPayment(selectedSalePaymentMethod, payment);
+      const attempt = await submitCoordinatedBasket();
       const combined = buildCombinedReceipt(attempt);
       if (!combined) {
         pendingCheckoutQuote = { coordinatedBasket: true, ...attempt.response };
@@ -904,7 +943,6 @@ async function recordSale() {
         renderSales(`Saved ${app.formatReceiptCurrency(attempt.response.completedAmount)}. ${app.formatReceiptCurrency(attempt.response.remainingAmount)} remains. Completed items and payment method are locked; reconnect and retry this exact saved purchase.`);
         return;
       }
-      clearSavedCoordinatedBasket();
       saleCart = [];
       pendingCheckoutQuote = null;
       app.closeModal();
@@ -968,6 +1006,9 @@ globalWindow.initializeSelectedSalePrice = initializeSelectedSalePrice;
 globalWindow.removeSaleCartItem = removeSaleCartItem;
 globalWindow.adjustSaleCartItem = adjustSaleCartItem;
 globalWindow.setExactCash = setExactCash;
+globalWindow.setSalePaymentMethod = setSalePaymentMethod;
+globalWindow.cancelSavedCoordinatedCheckout = cancelSavedCoordinatedCheckout;
+globalWindow.openRecoveredCoordinatedReceipt = openRecoveredCoordinatedReceipt;
 globalWindow.updatePaymentPreview = updatePaymentPreview;
 globalWindow.selectSaleProduct = selectSaleProduct;
 globalWindow.filterSaleProducts = filterSaleProducts;

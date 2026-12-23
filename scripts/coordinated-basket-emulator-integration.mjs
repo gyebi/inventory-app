@@ -27,8 +27,8 @@ const code = (error) => String(error?.code || "").replace(/^functions\//, "");
 const item = (productId, quantity, unit, details, expectedRevision) => ({ productId, quantity, unit, ...(details ? { details, expectedRevision } : {}) });
 const details = { baseUnit: "Each", saleUnit: "base", unitPricePesewas: 725 };
 
-function basket(attemptId, items, version = 1) {
-  return { protocolVersion: 1, attemptId, version, paymentMethod: "cash", items };
+function basket(attemptId, items, version = 1, paymentMethod = "cash") {
+  return { protocolVersion: 1, attemptId, version, paymentMethod, items };
 }
 async function client(label, user = users.cashier) {
   const app = initializeApp(SYNTHETIC_EMULATOR_FIREBASE_CONFIG, `coordinator-${label}-${suffix}`);
@@ -37,7 +37,7 @@ async function client(label, user = users.cashier) {
   connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
   connectFirestoreEmulator(db, "127.0.0.1", 8080); connectFunctionsEmulator(functions, "127.0.0.1", 5001);
   await signInWithEmailAndPassword(auth, user.email, password);
-  return { auth, db, classify: httpsCallable(functions, "quoteBasketCheckout"), quote: httpsCallable(functions, "quoteCoordinatedBasket"), submit: httpsCallable(functions, "submitCoordinatedBasket"), submitLegacy: httpsCallable(functions, "submitLegacySale"), discover: httpsCallable(functions, "getCoordinatedBasketAttempts") };
+  return { auth, db, classify: httpsCallable(functions, "quoteBasketCheckout"), quote: httpsCallable(functions, "quoteCoordinatedBasket"), confirm: httpsCallable(functions, "confirmCoordinatedBasket"), submit: httpsCallable(functions, "submitCoordinatedBasket"), cancel: httpsCallable(functions, "cancelCoordinatedBasket"), submitLegacy: httpsCallable(functions, "submitLegacySale"), discover: httpsCallable(functions, "getCoordinatedBasketAttempts") };
 }
 async function provision(admin, prefix) {
   const verified = `${prefix}-verified`; const opening = `${prefix}-opening`; const provisional = `${prefix}-provisional`;
@@ -53,6 +53,10 @@ async function provision(admin, prefix) {
   return { verified, opening, provisional, items: [item(verified, 2, "base"), item(verified, 1, "bulk"), item(opening, 1, "base"), item(provisional, 2, "base", details, 0)] };
 }
 async function quote(cashier, payload) { return (await cashier.quote(payload)).data; }
+const action = (payload) => ({ protocolVersion: 1, attemptId: payload.attemptId, version: payload.version });
+async function confirm(cashier, payload, paymentMethod = "cash", payment = { cashReceivedPesewas: 100000, momoAmountPesewas: 0 }) { return (await cashier.confirm({ ...action(payload), paymentMethod, payment })).data; }
+async function submit(cashier, payload) { return (await cashier.submit(action(payload))).data; }
+async function complete(cashier, payload, paymentMethod, payment) { await confirm(cashier, payload, paymentMethod, payment); return submit(cashier, payload); }
 async function classify(cashier, items) { return (await cashier.classify({ protocolVersion: 1, paymentMethod: "cash", items })).data; }
 async function discover(cashier) { return (await cashier.discover({ protocolVersion: 1 })).data.attempts; }
 async function expectReject(action, expectedCode) { await assert.rejects(action, (error) => code(error) === expectedCode); }
@@ -114,7 +118,7 @@ try {
   const adminMixedPayload = basket(`coord-admin-mixed-${suffix}`, [adminMixed.items[0], firstEntryLine]);
   const adminMixedQuote = await quote(adminSeller, adminMixedPayload);
   assert.equal(adminMixedQuote.groups.find((group) => group.type === "provisional")?.mayAuthorizeEnteredPrices, true);
-  const adminMixedDone = (await adminSeller.submit(adminMixedPayload)).data;
+  const adminMixedDone = await complete(adminSeller, adminMixedPayload);
   const adminMixedSales = await Promise.all(adminMixedDone.componentSaleIds.map((id) => getDoc(doc(adminSeller.db, "sales", id))));
   const authorizedComponent = adminMixedSales.find((entry) => entry.data()?.provisionalOpeningStock);
   assert.deepEqual(authorizedComponent?.data()?.priceAuthorizations?.map((entry) => [entry.productId, entry.saleUnit, entry.unitPricePesewas]), [[firstEntry, "base", 400]]);
@@ -138,7 +142,7 @@ try {
   const normalPayload = basket(`coord-normal-${suffix}`, normal.items);
   const normalQuote = await quote(cashier, normalPayload);
   assert.equal(normalQuote.groups.length, 3);
-  const normalDone = (await cashier.submit(normalPayload)).data;
+  const normalDone = await complete(cashier, normalPayload);
   assert.equal(normalDone.status, "completed");
   assert.deepEqual(normalDone.groups.map((group) => group.type), ["legacy", "opening", "provisional"]);
   assert.equal(new Set(normalDone.componentSaleIds).size, 3);
@@ -156,6 +160,47 @@ try {
   assert.match(receipt, /Counted stock/); assert.match(receipt, /Opening stock/);
   assert.match(receipt, /FINAL PAYABLE TOTAL/); assert.match(receipt, /Tax included in total/);
 
+  // The server keeps the original customer order independently of component
+  // route order, and the normalized basket payment is the receipt authority.
+  const ordered = await provision(admin, `coord-ordered-${suffix}`);
+  const orderedItems = [ordered.items[3], ordered.items[1], ordered.items[2], ordered.items[0]];
+  const orderedPayload = basket(`coord-ordered-${suffix}`, orderedItems, 1, "cash_mobile_money");
+  const orderedQuote = await quote(cashier, orderedPayload);
+  assert.deepEqual(orderedQuote.items.map((line) => line.productId), orderedItems.map((line) => line.productId), "saved cart keeps the customer order across route groups");
+  const orderedDone = await complete(cashier, orderedPayload, "cash_mobile_money", { cashReceivedPesewas: 5000, momoAmountPesewas: 1000 });
+  assert.equal(orderedDone.payment.method, "cash_mobile_money");
+  assert.deepEqual(buildCombinedReceipt({ response: orderedDone }).items.map((line) => [line.productId, line.saleUnit]), [[ordered.provisional, "base"], [ordered.verified, "bulk"], [ordered.opening, "base"], [ordered.verified, "base"]], "recovered receipt preserves the original mixed-line order");
+  assert(buildCombinedReceipt({ response: await submit(cashier, orderedPayload) }), "a completed attempt can rebuild its receipt after a lost success response");
+
+  // MoMo confirmation is normalized and saved before the idempotent component
+  // work starts; submission deliberately carries only ID/version.
+  const momo = await provision(admin, `coord-momo-${suffix}`); const momoPayload = basket(`coord-momo-${suffix}`, [momo.items[0], momo.items[2]], 1, "mobile_money");
+  const momoQuote = await quote(cashier, momoPayload);
+  const momoTotal = Math.round(momoQuote.remainingAmount * 100);
+  assert(Number.isSafeInteger(momoTotal) && momoTotal > 0, "MoMo quote did not expose a valid saved payable total");
+  const momoDone = await complete(cashier, momoPayload, "mobile_money", { cashReceivedPesewas: 0, momoAmountPesewas: momoTotal });
+  assert.equal(momoDone.payment.momoAppliedPesewas, momoTotal);
+
+  // Cancellation is a durable, owner-scoped transition before any component
+  // submission. Its transaction races the first submit guard exactly once.
+  const cancelled = await provision(admin, `coord-cancel-${suffix}`); const cancelledPayload = basket(`coord-cancel-${suffix}`, [cancelled.items[0], cancelled.items[2]]);
+  await quote(cashier, cancelledPayload);
+  const cancelledResult = (await cashier.cancel(action(cancelledPayload))).data;
+  assert.equal(cancelledResult.status, "cancelled");
+  assert((await admin.collection("purchaseAttemptCancellations").doc(`${users.cashier.uid}_${cancelledPayload.attemptId}`).get()).exists, "cancellation evidence is durable");
+  await expectReject(() => submit(cashier, cancelledPayload), "failed-precondition");
+  assert.equal((await getDoc(doc(cashier.db, "products", cancelled.verified))).data().quantity, 80, "cancelled checkout cannot deduct stock");
+
+  const cancelRace = await provision(admin, `coord-cancel-race-${suffix}`); const cancelRacePayload = basket(`coord-cancel-race-${suffix}`, [cancelRace.items[0], cancelRace.items[2]]);
+  await quote(cashier, cancelRacePayload); await confirm(cashier, cancelRacePayload);
+  const [cancelOutcome, submitOutcome] = await Promise.allSettled([cashier.cancel(action(cancelRacePayload)), cashier.submit(action(cancelRacePayload))]);
+  assert.equal([cancelOutcome, submitOutcome].filter((outcome) => outcome.status === "fulfilled").length, 1, "submit and cancel have one transactional winner");
+  const racedAttempt = await admin.collection("purchaseAttempts").doc(`${users.cashier.uid}_${cancelRacePayload.attemptId}`).get();
+  assert(["cancelled", "completed"].includes(racedAttempt.data()?.status), "the loser cannot leave an unexplained locked attempt");
+  if (racedAttempt.data()?.status === "cancelled") assert.equal((await getDoc(doc(cashier.db, "products", cancelRace.verified))).data().quantity, 80);
+  else assert.equal((await getDoc(doc(cashier.db, "products", cancelRace.verified))).data().quantity, 78);
+  await expectReject(() => cashier.submit({ ...action(cancelRacePayload), protocolVersion: 99 }), "failed-precondition");
+
   // 2 + 5: a known opening quote change happens after the verified component.
   // The saved partial record requires a new version/confirmation; an older
   // version cannot submit after that renewal.
@@ -163,36 +208,39 @@ try {
   const firstPayload = basket(`coord-after-first-${suffix}`, afterFirst.items);
   await quote(cashier, firstPayload);
   await admin.collection("openingStockProducts").doc(afterFirst.opening).update({ basePricePesewas: 600, revision: 2 });
-  await expectReject(() => cashier.submit(firstPayload), "failed-precondition");
+  await confirm(cashier, firstPayload);
+  await expectReject(() => submit(cashier, firstPayload), "failed-precondition");
   let saved = (await discover(secondDevice)).find((attempt) => attempt.id === firstPayload.attemptId);
   assert.equal(saved.groups.filter((group) => group.status === "completed").length, 1);
   const renewedFirst = await quote(secondDevice, firstPayload);
   assert.equal(renewedFirst.version, 2);
-  await expectReject(() => cashier.submit(firstPayload), "failed-precondition");
+  await expectReject(() => submit(cashier, firstPayload), "failed-precondition");
   const renewedFirstPayload = basket(firstPayload.attemptId, firstPayload.items, renewedFirst.version);
-  assert.equal((await secondDevice.submit(renewedFirstPayload)).data.status, "completed");
+  assert.equal((await submit(secondDevice, renewedFirstPayload)).status, "completed");
 
   // 2: the provisional revision changes after legacy and opening commit.
   const afterSecond = await provision(admin, `coord-after-second-${suffix}`);
   const secondPayload = basket(`coord-after-second-${suffix}`, afterSecond.items);
   await quote(cashier, secondPayload);
   await admin.collection("provisionalOpeningStockProducts").doc(afterSecond.provisional).update({ revision: 1 });
-  await expectReject(() => cashier.submit(secondPayload), "aborted");
+  await confirm(cashier, secondPayload);
+  await expectReject(() => submit(cashier, secondPayload), "aborted");
   saved = (await discover(cashier)).find((attempt) => attempt.id === secondPayload.attemptId);
   assert.equal(saved.groups.filter((group) => group.status === "completed").length, 2);
   const refreshedItems = secondPayload.items.map((entry) => entry.productId === afterSecond.provisional ? { ...entry, expectedRevision: 1 } : entry);
   const renewedSecond = await quote(cashier, basket(secondPayload.attemptId, refreshedItems));
   assert.equal(renewedSecond.version, 2);
-  assert.equal((await cashier.submit(basket(secondPayload.attemptId, refreshedItems, 2))).data.status, "completed");
+  assert.equal((await submit(cashier, basket(secondPayload.attemptId, refreshedItems, 2))).status, "completed");
 
   // 3 + 4: overlapping retries and a deliberately ignored first response use
   // exactly the same component identities. A replacement same-cashier session
   // resolves the saved records; no duplicate deductions/sales appear.
   const raced = await provision(admin, `coord-race-${suffix}`); const racePayload = basket(`coord-race-${suffix}`, raced.items);
   await quote(cashier, racePayload);
-  const [raceA, raceB] = await Promise.all([cashier.submit(racePayload), secondDevice.submit(racePayload)]);
+  await confirm(cashier, racePayload);
+  const [raceA, raceB] = await Promise.all([cashier.submit(action(racePayload)), secondDevice.submit(action(racePayload))]);
   assert([raceA.data.status, raceB.data.status].every((status) => ["partial", "completed"].includes(status)));
-  const recovered = (await secondDevice.submit(racePayload)).data; // first response is intentionally ignored
+  const recovered = await submit(secondDevice, racePayload); // first response is intentionally ignored
   assert.equal(recovered.status, "completed");
   const raceIds = recovered.componentSaleIds;
   assert.equal(new Set(raceIds).size, 3);
@@ -200,10 +248,10 @@ try {
 
   // 6: owner-only discovery, unauthorized/tampered payloads, and direct
   // registry writes are rejected. A different sales cashier cannot resolve it.
-  await expectReject(() => other.submit(racePayload), "not-found");
+  await expectReject(() => other.submit(action(racePayload)), "not-found");
   assert.equal((await discover(other)).some((attempt) => attempt.id === racePayload.attemptId), false);
-  const tampered = { ...normalPayload, version: normalDone.version, paymentMethod: "card" };
-  await expectReject(() => cashier.submit(tampered), "permission-denied");
+  const tampered = { ...normalPayload, version: normalDone.version, paymentMethod: "card", items: normalPayload.items.slice().reverse() };
+  assert.equal((await cashier.submit(tampered)).data.status, "completed", "browser cart/payment tampering cannot replace the saved server submission payload");
   await expectReject(() => setDoc(doc(cashier.db, "purchaseAttempts", `${users.cashier.uid}_${racePayload.attemptId}`), { status: "completed" }), "permission-denied");
   await signOut(other.auth);
   await expectReject(() => other.discover({ protocolVersion: 1 }), "unauthenticated");

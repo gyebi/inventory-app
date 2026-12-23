@@ -505,9 +505,17 @@ exports.quoteCoordinatedBasket = onCall(
   { cors: ALLOWED_ORIGINS },
   async (request) => basketCoordinatorService.quoteCoordinatedBasket(request)
 );
+exports.confirmCoordinatedBasket = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => basketCoordinatorService.confirmCoordinatedBasket(request)
+);
 exports.submitCoordinatedBasket = onCall(
   { cors: ALLOWED_ORIGINS },
   async (request) => basketCoordinatorService.submitCoordinatedBasket(request)
+);
+exports.cancelCoordinatedBasket = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => basketCoordinatorService.cancelCoordinatedBasket(request)
 );
 exports.getCoordinatedBasketAttempts = onCall(
   { cors: ALLOWED_ORIGINS },
