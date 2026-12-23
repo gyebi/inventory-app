@@ -214,6 +214,13 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // A cancelled checkout remains auditable even when a completed coordinator
+    // record is eventually retained or archived. Only its callable guard can
+    // create this evidence.
+    match /purchaseAttemptCancellations/{attemptId} {
+      allow read, write: if false;
+    }
+
     match /legacySaleRequests/{requestId} {
       allow read, write: if false;
     }
