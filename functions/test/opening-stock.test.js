@@ -30,7 +30,7 @@ function fixture(overrides = {}) {
       return {
         doc(id) { return makeRef(`${name}/${id}`); },
         where(field, operator, value) {
-          return { collection: name, field, operator, value, limit() { return this; } };
+          return { collection: name, field, operator, value, limitCount: 1, limit(count) { this.limitCount = count; return this; } };
         }
       };
     },
@@ -42,7 +42,7 @@ function fixture(overrides = {}) {
           if (ref && typeof ref.collection === "string") {
             const docs = [...documents.entries()]
               .filter(([path, value]) => path.startsWith(`${ref.collection}/`) && path.split("/").length === 2 && ref.operator === "==" && value?.[ref.field] === ref.value)
-              .slice(0, 1)
+              .slice(0, ref.limitCount || 1)
               .map(([path, value]) => ({ ref: { path }, exists: true, data: () => structuredClone(value) }));
             return { empty: docs.length === 0, docs };
           }
@@ -89,6 +89,17 @@ const payload = () => ({
 
 const request = (data = payload(), uid = "admin") => ({
   auth: { uid }, data
+});
+
+const reconciliationPayload = (changes = {}) => ({
+  productId: "water",
+  expectedSetupRevision: 1,
+  expectedProductQuantity: 60,
+  packaging: { baseUnit: "Bottle", bulkEnabled: true, bulkUnit: "Carton", unitsPerBulk: 12 },
+  physicalBaseQuantity: 41,
+  receiptDecisions: [{ receiptId: "legacy-receipt", includedInAudit: true }],
+  explanation: "Shelf count after discovering a legacy receipt conflict.",
+  ...changes
 });
 
 const rejectsCode = (work, code) =>
@@ -168,6 +179,63 @@ test("recorded stock, v2, secure mode and missing tax setup remain protected", a
   const { api, documents } = fixture();
   documents.delete("settings/tax");
   await rejectsCode(() => api.configureProduct(request()), "failed-precondition");
+});
+
+test("Admin reconciliation uses only the physical count and audits legacy receipt decisions", async () => {
+  const { api, documents } = fixture({
+    "products/water": { name: "Water", quantity: 60, active: true },
+    "stockReceipts/legacy-receipt": { productId: "water", quantityReceived: 60, invoiceNumber: "INV-OLD" },
+    "sales/legacy-sale": { productId: "water", openingStock: true, actualQtySold: 9 }
+  });
+  // This setup predates the receiving guard; configuration itself must still
+  // remain unable to replace an already-recorded balance.
+  documents.set("openingStockProducts/water", {
+    productId: "water", status: "unverified", revision: 1,
+    baseUnit: "Bottle", bulkEnabled: true, bulkUnit: "Carton", unitsPerBulk: 12,
+    basePricePesewas: 300, bulkPricePesewas: 3200
+  });
+  const preview = await api.previewReconciliation(request(reconciliationPayload()));
+  assert.equal(preview.committed, false);
+  assert.equal(preview.before.recordedProductQuantity, 60);
+  assert.equal(preview.after.verifiedCurrentBalance, 41);
+  assert.equal(preview.receiptDecisions[0].recordedBaseQuantity, 60);
+  assert.equal(preview.anomalySummary.salesAreNotProofOfPhysicalMovement, true);
+
+  const confirmed = await api.confirmReconciliation(request(reconciliationPayload({
+    idempotencyKey: "reconcile-water-legacy-0001", expectedPreviewFingerprint: preview.previewFingerprint
+  })));
+  assert.equal(confirmed.committed, true);
+  assert.equal(documents.get("products/water").quantity, 41);
+  assert.equal(documents.get("openingStockProducts/water").status, "verified");
+  assert.equal(documents.get("openingStockBalances/water").totalBaseQuantity, 41);
+  assert.equal(documents.get("openingStockBalances/water").batches[0].baseQuantity, 41);
+  const audit = documents.get("openingStockReconciliations/water");
+  assert.equal(audit.receiptQuantitiesAddedToBalance, false);
+  assert.equal(audit.physicalCountInferredFromCatalog, false);
+  assert.equal(audit.anomalySummary.saleRecords, 1);
+  assert.equal(documents.get("stockReceipts/legacy-receipt").quantityReceived, 60);
+  assert.equal(documents.get("sales/legacy-sale").actualQtySold, 9);
+});
+
+test("reconciliation rejects non-Admins, stale records, missing receipt decisions and duplicate confirmations", async () => {
+  const { api, documents } = fixture({
+    "products/water": { name: "Water", quantity: 60, active: true },
+    "stockReceipts/legacy-receipt": { productId: "water", quantityReceived: 60 }
+  });
+  documents.set("openingStockProducts/water", {
+    productId: "water", status: "unverified", revision: 1,
+    baseUnit: "Bottle", bulkEnabled: true, bulkUnit: "Carton", unitsPerBulk: 12,
+    basePricePesewas: 300, bulkPricePesewas: 3200
+  });
+  await rejectsCode(() => api.previewReconciliation(request(reconciliationPayload(), "sales")), "permission-denied");
+  await rejectsCode(() => api.previewReconciliation(request(reconciliationPayload({ receiptDecisions: [] }))), "aborted");
+  await rejectsCode(() => api.previewReconciliation(request(reconciliationPayload({ expectedProductQuantity: 59 }))), "aborted");
+  const preview = await api.previewReconciliation(request(reconciliationPayload()));
+  const confirmation = reconciliationPayload({ idempotencyKey: "reconcile-water-legacy-0002", expectedPreviewFingerprint: preview.previewFingerprint });
+  const first = await api.confirmReconciliation(request(confirmation));
+  const retry = await api.confirmReconciliation(request(confirmation));
+  assert.deepEqual(retry, first);
+  await rejectsCode(() => api.confirmReconciliation(request({ ...confirmation, physicalBaseQuantity: 42 })), "already-exists");
 });
 
 test("stale edits reject and details lock after sales or counting starts", async () => {

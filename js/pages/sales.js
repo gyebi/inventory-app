@@ -54,6 +54,10 @@ function openingStockSetup(productId) {
   return (state.openingStockProducts || []).find((setup) => setup.productId === productId && setup.status === "unverified") || null;
 }
 
+function openingStockReconciliationRequired(product) {
+  return Boolean(product && openingStockSetup(product.id) && Number(product.quantity || 0) > 0);
+}
+
 function supportsBulkSelling(product) {
   const opening = openingStockSetup(product?.id);
   const source = opening || product || {};
@@ -428,6 +432,7 @@ function renderSales(error = "") {
   }
 
   const products = sortProductsForPresentation(state.products);
+  const reconciliationRequired = products.filter(openingStockReconciliationRequired);
 
   if (!selectedProductId || !products.some((product) => product.id === selectedProductId)) {
     selectedProductId = products[0]?.id || "";
@@ -444,12 +449,12 @@ function renderSales(error = "") {
   if (!supportsBulkSelling(selectedProduct)) selectedSaleUnit = "base";
   const { availableBaseQuantity } = getSaleAvailabilitySummary(selectedProduct, selectedSaleUnit);
   const productCards = sortProductsForPresentation(products
-    .filter((product) => getCommittedBaseQuantity(product) > 0 || openingStockSetup(product.id) || isPotentialProvisionalProduct(product)))
+    .filter((product) => !openingStockReconciliationRequired(product) && (getCommittedBaseQuantity(product) > 0 || openingStockSetup(product.id) || isPotentialProvisionalProduct(product)))
     .map((product) => {
       const price = getSaleUnitPrice(product, selectedSaleUnit);
       const isSelected = product.id === selectedProduct.id;
     return `<button type="button" class="sale-product-card ${isSelected ? "is-selected" : ""}" data-sale-product-search="${escapeHtml(`${product.name} ${product.category || ""}`.toLowerCase())}" onclick="selectSaleProduct('${product.id}')"><strong>${escapeHtml(product.name)}</strong><small>${escapeHtml(product.category || getSaleUnitDisplayLabel(product, selectedSaleUnit))}</small><b>${price > 0 ? app.formatReceiptCurrency(price) : "Price required"}</b></button>`;
-    }).join("");
+    })).join("");
   const localPrinter = localStorage.getItem("receiptPrinterType") === "mpt58";
   const canManagePrinter = hasPermission("manage_settings");
   const printerMessage =
@@ -476,6 +481,7 @@ function renderSales(error = "") {
     ${coordinatedAttempt?.status === "completed" && buildCombinedReceipt(coordinatedAttempt) ? `<div class="message success">A completed coordinated receipt is available on this device. <button type="button" onclick="openRecoveredCoordinatedReceipt()">Open receipt again</button></div>` : ""}
     <div class="sr-only" aria-live="polite">${escapeHtml(salesNotice)}</div>
     ${unresolvedCheckout ? `<div class="message error">A server checkout is awaiting confirmation. Its cart cannot be changed. Use “Review & complete sale” to retry the same server request.</div>` : ""}
+    ${reconciliationRequired.length ? `<div class="message error"><strong>Reconciliation required — POS basket preserved</strong><br>${reconciliationRequired.map((product) => escapeHtml(product.name)).join(", ")} has recorded legacy stock while Opening Stock is unverified. No new sale was committed for that product. An active Admin must use <strong>Opening Stock → Reconciliation required</strong> and choose <strong>Reconcile product</strong>. <button type="button" onclick="navigate('openingStock')">Open Opening Stock</button></div>` : ""}
 
     <div class="sale-panel sale-pos-layout">
       <div class="sale-summary">
@@ -498,7 +504,7 @@ function renderSales(error = "") {
           <select id="productIndex" onchange="selectSaleProduct(this.value)">${options}</select>
         </div>
 
-        ${isPotentialProvisionalProduct(selectedProduct) && !openingStockSetup(selectedProduct.id) ? renderProvisionalEntry(selectedProduct, unresolvedCheckout) : renderSaleEntry(selectedProduct, unresolvedCheckout)}
+        ${openingStockReconciliationRequired(selectedProduct) ? `<div class="message error"><strong>${escapeHtml(selectedProduct.name)} needs reconciliation.</strong><br>This POS basket remains unchanged. An active Admin must use Opening Stock → Reconciliation required → Reconcile product before this item can be sold.</div>` : (isPotentialProvisionalProduct(selectedProduct) && !openingStockSetup(selectedProduct.id) ? renderProvisionalEntry(selectedProduct, unresolvedCheckout) : renderSaleEntry(selectedProduct, unresolvedCheckout))}
       </div>
 
       <div class="sale-cart">
@@ -619,6 +625,11 @@ async function addSaleCartItem(retry = null) {
 
   if (!product) {
     renderSales("Choose a product before adding it to the sale.");
+    return;
+  }
+
+  if (openingStockReconciliationRequired(product)) {
+    renderSales(`${product.name} has recorded legacy stock while its Opening Stock count is unverified. No sale was committed and your basket was preserved. An active Admin must use Opening Stock → Reconciliation required → Reconcile product.`);
     return;
   }
 

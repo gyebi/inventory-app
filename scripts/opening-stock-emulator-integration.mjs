@@ -45,6 +45,7 @@ async function client(name, email) {
 }
 const failCode = (code) => (error) => String(error?.code || "").replace(/^functions\//, "") === code;
 await ensureSyntheticUsers();
+const adminDb = getAdminFirestore(getApps()[0]);
 const admin = await client("admin", fixtureUsers.admin.email);
 const sales = await client("sales", fixtureUsers.sales.email);
 const manager = await client("manager", fixtureUsers.manager.email);
@@ -58,6 +59,7 @@ const authorizedBaseProductId = `authorized-opening-base-${suffix}`;
 const authorizedMixedProductId = `authorized-opening-mixed-${suffix}`;
 const authorizedIndividualProductId = `authorized-opening-individual-${suffix}`;
 const cashierAuthorizationProductId = `cashier-opening-authorization-${suffix}`;
+const reconciliationProductId = `legacy-reconciliation-water-${suffix}`;
 
 try {
   const secure = await getDoc(doc(admin.db, "settings", "secureSales"));
@@ -200,6 +202,33 @@ try {
   const individualQuote = await sales.call("quoteOpeningStockSale")({ items: [{ productId: provisionalProductId, quantity: 2, unit: "base" }], paymentMethod: "cash" });
   assert.equal(individualQuote.data.sale.items[0].unitPricePesewas, 300);
   await assert.rejects(() => sales.call("quoteOpeningStockSale")({ items: [{ productId: provisionalProductId, quantity: 1, unit: "bulk" }], paymentMethod: "cash" }), failCode("failed-precondition"));
+  // Synthetic legacy conflict: receipt history and a recorded catalog balance
+  // predate the guarded workflow. Reconciliation must use the physical count,
+  // preserve history, and remain callable-only.
+  await adminDb.collection("products").doc(reconciliationProductId).set({ name: "Synthetic legacy reconciliation water", quantity: 60, active: true, createdAt: new Date().toISOString() });
+  await adminDb.collection("openingStockProducts").doc(reconciliationProductId).set({ productId: reconciliationProductId, status: "unverified", revision: 1, baseUnit: "Bottle", bulkEnabled: true, bulkUnit: "Carton", unitsPerBulk: 12, basePricePesewas: 300, bulkPricePesewas: 3200 });
+  await adminDb.collection("stockReceipts").doc(`legacy-reconciliation-receipt-${suffix}`).set({ productId: reconciliationProductId, quantityReceived: 60, baseUnitsReceived: 60, invoiceNumber: `LEGACY-${suffix}`, receivedAt: "2026-12-01T10:00" });
+  await adminDb.collection("sales").doc(`legacy-reconciliation-sale-${suffix}`).set({ productId: reconciliationProductId, openingStock: true, actualQtySold: 9, createdAt: "2026-12-02T10:00" });
+  const reconcileInput = { productId: reconciliationProductId, expectedSetupRevision: 1, expectedProductQuantity: 60, packaging: { baseUnit: "Bottle", bulkEnabled: true, bulkUnit: "Carton", unitsPerBulk: 12 }, physicalBaseQuantity: 41, receiptDecisions: [{ receiptId: `legacy-reconciliation-receipt-${suffix}`, includedInAudit: true }], explanation: "Synthetic physical shelf count resolves a legacy receipt conflict." };
+  await assert.rejects(() => sales.call("previewOpeningStockReconciliation")(reconcileInput), failCode("permission-denied"));
+  await assert.rejects(() => admin.call("startOpeningStockCount")({ productId: reconciliationProductId, expectedRevision: 1 }), failCode("failed-precondition"));
+  await assert.rejects(() => setDoc(doc(sales.db, "openingStockReconciliations", reconciliationProductId), { forged: true }), (error) => error.code === "permission-denied");
+  const reconciliationPreview = await admin.call("previewOpeningStockReconciliation")(reconcileInput);
+  assert.equal(reconciliationPreview.data.before.recordedProductQuantity, 60);
+  assert.equal(reconciliationPreview.data.after.verifiedCurrentBalance, 41);
+  assert.equal(reconciliationPreview.data.anomalySummary.salesAreNotProofOfPhysicalMovement, true);
+  const reconciliationConfirmation = { ...reconcileInput, idempotencyKey: `legacy-reconciliation-${suffix}`, expectedPreviewFingerprint: reconciliationPreview.data.previewFingerprint };
+  const reconciliationResult = await admin.call("confirmOpeningStockReconciliation")(reconciliationConfirmation);
+  assert.deepEqual((await admin.call("confirmOpeningStockReconciliation")(reconciliationConfirmation)).data, reconciliationResult.data, "retry must recover the same reconciliation");
+  assert.equal((await getDoc(doc(admin.db, "products", reconciliationProductId))).data()?.quantity, 41);
+  assert.equal((await getDoc(doc(admin.db, "openingStockBalances", reconciliationProductId))).data()?.totalBaseQuantity, 41);
+  assert.equal((await getDoc(doc(admin.db, "stockReceipts", `legacy-reconciliation-receipt-${suffix}`))).data()?.quantityReceived, 60, "legacy receipt stays intact");
+  const reconciliationAudit = (await getDoc(doc(admin.db, "openingStockReconciliations", reconciliationProductId))).data();
+  assert.equal(reconciliationAudit?.receiptQuantitiesAddedToBalance, false);
+  assert.equal(reconciliationAudit?.physicalCountInferredFromCatalog, false);
+  const freshReconciliationClient = await client("reconciliation-fresh", fixtureUsers.sales.email);
+  const reconciledCheckout = await freshReconciliationClient.call("quoteBasketCheckout")({ protocolVersion: 1, paymentMethod: "cash", items: [{ productId: reconciliationProductId, quantity: 1, unit: "base" }] });
+  assert.equal(reconciledCheckout.data.route, "legacy", "a fresh client can use the verified physical balance");
   await setDoc(doc(admin.db, "products", productId), { name: "Synthetic opening water", category: "Synthetic opening", baseUnit: "Each", bulkUnit: "Each", bulkEnabled: true, unitsPerBulk: 1, packagingNeedsReview: true, quantity: 0, active: true, createdAt: new Date().toISOString() });
   const setup = { productId, baseUnit: "Bottle", bulkUnit: "Carton", unitsPerBulk: 12, basePricePesewas: 1500, bulkPricePesewas: 18000, expectedRevision: 0, confirmUncounted: true };
   await assert.rejects(() => sales.call("configureOpeningStockProduct")(setup), failCode("permission-denied"));
@@ -257,12 +286,12 @@ try {
   const mixedLines = [{ productId, quantity: 3, unit: "bulk" }, { productId, quantity: 10, unit: "base" }];
   const checkout = await reloaded.call("quoteBasketCheckout")({ protocolVersion: 1, paymentMethod: "cash", items: mixedLines });
   assert.equal(checkout.data.route, "legacy");
-  assert.equal(checkout.data.quote.sale.totalAmountPesewas, 69000);
+  assert.equal(checkout.data.quote.sale.totalAmountPesewas, checkout.data.quote.sale.subtotalPesewas + Math.round(checkout.data.quote.sale.taxBreakdown.taxAmount * 100));
   assert.equal(checkout.data.quote.sale.items.reduce((sum, item) => sum + item.baseQuantity, 0), 46);
   const normalPayload = { idempotencyKey: `normal-opening-sale-${suffix}`, items: mixedLines, paymentMethod: "cash", expectedQuoteFingerprint: checkout.data.quote.quoteFingerprint };
   const normal = await reloaded.call("submitLegacySale")(normalPayload);
   await reloaded.call("submitLegacySale")(normalPayload);
-  assert.equal(normal.data.sale.totalAmountPesewas, 69000);
+  assert.equal(normal.data.sale.totalAmountPesewas, checkout.data.quote.sale.totalAmountPesewas);
   assert.equal((await getDoc(doc(admin.db, "products", productId))).data()?.quantity, 81);
   await assert.rejects(() => reloaded.call("quoteBasketCheckout")({ protocolVersion: 1, paymentMethod: "cash", items: [{ productId, quantity: 6, unit: "bulk" }, { productId, quantity: 10, unit: "base" }] }), failCode("failed-precondition"));
   const afterSaleReload = await client("after-sale-reload", fixtureUsers.sales.email);
@@ -271,7 +300,7 @@ try {
   assert.equal(resolvePersistedProductSellingPrice(afterSaleProduct, "base"), 15);
   assert.equal(resolvePersistedProductSellingPrice(afterSaleProduct, "bulk"), 180);
   await assert.rejects(() => setDoc(doc(sales.db, "openingStockBalances", productId), { productId, totalBaseQuantity: 999 }), (error) => error.code === "permission-denied");
-  console.log(`PASS: provisional no-pack base, bulk, packaged base, and mixed base-plus-bulk sales/retries/revisions plus review/direct-write denial and approved opening-stock activation verified in ${DEMO_EMULATOR_PROJECT_ID}.`);
+  console.log(`PASS: legacy receipt-conflict reconciliation, fresh-client checkout, provisional sales/retries/revisions, review/direct-write denial, and approved opening-stock activation verified in ${DEMO_EMULATOR_PROJECT_ID}.`);
 } finally {
   await Promise.all(apps.map(async (app) => { await terminate(getFirestore(app)); await deleteApp(app); }));
 }

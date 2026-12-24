@@ -7,8 +7,12 @@ const { validatePaymentDetails } = require("./paymentDetails");
 function createOpeningStockService({ db, FieldValue, HttpsError }) {
   const PROVISIONAL_SHARED_PACKAGING_CONTRACT_VERSION = 2;
 
-  function fail(code, message) {
-    throw new HttpsError(code, message);
+  function fail(code, message, details) {
+    throw new HttpsError(code, message, details);
+  }
+
+  function workflowFailure(code, message, workflow) {
+    fail(code, message, { workflow: { committed: false, uncertain: false, ...workflow } });
   }
 
   function validateSetup(data) {
@@ -961,6 +965,271 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     return { productId, expectedRevision: data.expectedRevision, batches: normalizedBatches };
   }
 
+  // Reconciliation is deliberately separate from the ordinary opening count.
+  // It is for a legacy product that was put into the unverified workflow before
+  // a pre-existing balance was discovered.  Its physical count is authoritative:
+  // historical receipt quantities and sale-shaped anomalies are retained as
+  // evidence, but are never used to calculate a new balance.
+  function reconciliationInput(data, { confirmation = false } = {}) {
+    const allowed = new Set([
+      "productId", "expectedSetupRevision", "expectedProductQuantity", "packaging",
+      "physicalBaseQuantity", "receiptDecisions", "explanation",
+      ...(confirmation ? ["idempotencyKey", "expectedPreviewFingerprint"] : [])
+    ]);
+    if (!data || typeof data !== "object" || Array.isArray(data) ||
+        Object.keys(data).some((key) => !allowed.has(key))) {
+      fail("invalid-argument", "Invalid opening-stock reconciliation request.");
+    }
+    const id = productId(data.productId);
+    const expectedSetupRevision = boundedInteger(data.expectedSetupRevision, "Opening-stock revision", 1, 1000000000);
+    const expectedProductQuantity = boundedInteger(data.expectedProductQuantity, "Recorded stock", 0, 1000000000);
+    const physicalBaseQuantity = boundedInteger(data.physicalBaseQuantity, "Current physical count", 0, 1000000000);
+    const explanation = typeof data.explanation === "string" ? data.explanation.trim() : "";
+    if (explanation.length < 8 || explanation.length > 4000 || /[\x00-\x1f\x7f]/.test(explanation)) {
+      fail("invalid-argument", "A clear reconciliation explanation of 8 to 4,000 printable characters is required.");
+    }
+    const packaging = data.packaging;
+    if (!packaging || typeof packaging !== "object" || Array.isArray(packaging) ||
+        Object.keys(packaging).some((key) => !["baseUnit", "bulkEnabled", "bulkUnit", "unitsPerBulk"].includes(key))) {
+      fail("invalid-argument", "Verified packaging is required for reconciliation.");
+    }
+    const baseUnit = shortLabel(packaging.baseUnit, "Base unit");
+    if (typeof packaging.bulkEnabled !== "boolean") fail("invalid-argument", "Verified bulk packaging choice is required.");
+    const bulkEnabled = packaging.bulkEnabled;
+    const bulkUnit = bulkEnabled ? shortLabel(packaging.bulkUnit, "Bulk unit") : null;
+    const unitsPerBulk = bulkEnabled ? boundedInteger(packaging.unitsPerBulk, "Units per bulk", 1, 1000000) : null;
+    if (!bulkEnabled && (packaging.bulkUnit != null || packaging.unitsPerBulk != null)) {
+      fail("invalid-argument", "Bulk packaging values must be omitted when bulk selling is disabled.");
+    }
+    if (bulkEnabled && baseUnit.toLowerCase() === bulkUnit.toLowerCase() && unitsPerBulk !== 1) {
+      fail("invalid-argument", "Identical base and bulk labels require a conversion of one.");
+    }
+    if (!Array.isArray(data.receiptDecisions) || data.receiptDecisions.length > 200) {
+      fail("invalid-argument", "A receipt inclusion decision is required for every recorded receipt.");
+    }
+    const receiptIds = new Set();
+    const receiptDecisions = data.receiptDecisions.map((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry) ||
+          Object.keys(entry).some((key) => !["receiptId", "includedInAudit"].includes(key))) {
+        fail("invalid-argument", "Each receipt decision must name one receipt and whether it is included in the audit.");
+      }
+      const receiptId = String(entry.receiptId || "").trim();
+      if (!receiptId || receiptId.length > 128 || receiptId.includes("/") || receiptIds.has(receiptId) || typeof entry.includedInAudit !== "boolean") {
+        fail("invalid-argument", "Receipt decisions must be unique and explicit.");
+      }
+      receiptIds.add(receiptId);
+      return { receiptId, includedInAudit: entry.includedInAudit };
+    }).sort((left, right) => left.receiptId.localeCompare(right.receiptId));
+    const result = { productId: id, expectedSetupRevision, expectedProductQuantity, physicalBaseQuantity,
+      packaging: { baseUnit, bulkEnabled, bulkUnit, unitsPerBulk }, receiptDecisions, explanation };
+    if (!confirmation) return result;
+    result.idempotencyKey = requestKey(data.idempotencyKey);
+    if (typeof data.expectedPreviewFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(data.expectedPreviewFingerprint)) {
+      fail("failed-precondition", "Preview the current reconciliation before confirming it.");
+    }
+    result.expectedPreviewFingerprint = data.expectedPreviewFingerprint;
+    return result;
+  }
+
+  function packagingMatchesReconciliation(setup, packaging) {
+    const bulkEnabled = setupBulkEnabled(setup);
+    return setup.baseUnit === packaging.baseUnit && bulkEnabled === packaging.bulkEnabled &&
+      (!bulkEnabled || (setup.bulkUnit === packaging.bulkUnit && setup.unitsPerBulk === packaging.unitsPerBulk));
+  }
+
+  function receiptAudit(receipts, decisions) {
+    const byId = new Map(decisions.map((entry) => [entry.receiptId, entry]));
+    const ids = receipts.map((entry) => entry.id).sort();
+    if (ids.length !== decisions.length || ids.some((id) => !byId.has(id))) {
+      fail("aborted", "Recorded receipts changed. Reload the reconciliation before confirming.");
+    }
+    return receipts.map((entry) => ({
+      receiptId: entry.id,
+      includedInAudit: byId.get(entry.id).includedInAudit,
+      // This snapshot is explanatory evidence, not an input to the balance.
+      recordedBaseQuantity: Number.isSafeInteger(entry.baseUnitsReceived) ? entry.baseUnitsReceived :
+        (Number.isSafeInteger(entry.quantityReceived) ? entry.quantityReceived : null),
+      reference: String(entry.invoiceNumber || entry.purchaseId || entry.id),
+      receivedAt: entry.receivedAt || entry.createdAt || null
+    })).sort((left, right) => left.receiptId.localeCompare(right.receiptId));
+  }
+
+  async function reconciliationSnapshot(transaction, uid, input) {
+    const [profileDoc, modeDoc, productDoc, setupDoc, balanceDoc, countDoc, receiptsDoc, salesDoc] = await Promise.all([
+      transaction.get(db.collection("users").doc(uid)),
+      transaction.get(db.collection("settings").doc("secureSales")),
+      transaction.get(db.collection("products").doc(input.productId)),
+      transaction.get(db.collection("openingStockProducts").doc(input.productId)),
+      transaction.get(db.collection("openingStockBalances").doc(input.productId)),
+      transaction.get(db.collection("openingStockCounts").doc(input.productId)),
+      transaction.get(db.collection("stockReceipts").where("productId", "==", input.productId).limit(200)),
+      transaction.get(db.collection("sales").where("productId", "==", input.productId).limit(200))
+    ]);
+    const profile = profileDoc.exists ? profileDoc.data() : null;
+    if (!activeAdmin(profile)) workflowFailure("permission-denied", "Only an active Admin can reconcile recorded opening stock.", {
+      condition: "admin_required", resolver: "an active Admin", destination: "Opening Stock → Reconciliation required"
+    });
+    if (modeDoc.exists && modeDoc.data()?.enabled === true) {
+      workflowFailure("failed-precondition", "Opening-stock reconciliation is unavailable in secure inventory mode.", {
+        condition: "secure_inventory_mode", resolver: "an inventory administrator", destination: "Inventory → authoritative batches"
+      });
+    }
+    const product = productDoc.exists ? productDoc.data() : null;
+    const setup = setupDoc.exists ? setupDoc.data() : null;
+    if (!product || !setup || setup.status !== "unverified" || balanceDoc.exists || countDoc.data?.()?.status === "counting") {
+      workflowFailure("failed-precondition", "This product is no longer eligible for opening-stock reconciliation. Reload the Opening Stock list.", {
+        condition: "workflow_changed", resolver: "an active Admin", destination: "Opening Stock → Reconciliation required"
+      });
+    }
+    if (!Number.isSafeInteger(product.quantity) || product.quantity < 0 ||
+        (product.sellableQuantity !== undefined && (!Number.isSafeInteger(product.sellableQuantity) || product.sellableQuantity !== 0))) {
+      workflowFailure("failed-precondition", "The recorded product balance is not safe to reconcile. No change was committed.", {
+        condition: "invalid_recorded_balance", resolver: "an active Admin", destination: "Opening Stock → Reconciliation required"
+      });
+    }
+    if (product.quantity === 0 || setup.revision !== input.expectedSetupRevision || product.quantity !== input.expectedProductQuantity) {
+      workflowFailure("aborted", "The opening-stock setup or recorded balance changed. Reload the preview before confirming.", {
+        condition: "stale_revision_or_stock", resolver: "an active Admin", destination: "Opening Stock → Reconciliation required"
+      });
+    }
+    if (!packagingMatchesReconciliation(setup, input.packaging)) {
+      workflowFailure("failed-precondition", "Verified packaging does not match the approved opening-stock setup. No change was committed.", {
+        condition: "packaging_not_verified", resolver: "an active Admin", destination: "Opening Stock → update approved packaging"
+      });
+    }
+    const receipts = receiptsDoc.docs.map((snapshot) => ({ id: snapshot.ref.path.split("/").pop(), ...(snapshot.data() || {}) }));
+    const sales = salesDoc.docs.map((snapshot) => ({ id: snapshot.ref.path.split("/").pop(), ...(snapshot.data() || {}) }));
+    const receiptDecisions = receiptAudit(receipts, input.receiptDecisions);
+    const anomalySummary = {
+      receiptRecords: receipts.length,
+      saleRecords: sales.length,
+      openingStockSaleRecords: sales.filter((sale) => sale.openingStock === true).length,
+      // Sales can be missing, duplicated, or not tied to a physical count. They
+      // remain an anomaly indicator only and never reduce the physical count.
+      salesAreNotProofOfPhysicalMovement: true
+    };
+    const previewCore = {
+      productId: input.productId,
+      expectedSetupRevision: input.expectedSetupRevision,
+      expectedProductQuantity: input.expectedProductQuantity,
+      packaging: input.packaging,
+      physicalBaseQuantity: input.physicalBaseQuantity,
+      receiptDecisions,
+      anomalySummary,
+      explanation: input.explanation
+    };
+    const previewFingerprint = hash(JSON.stringify(previewCore));
+    return {
+      profile, product, setup, receipts, receiptDecisions, anomalySummary,
+      preview: {
+        ...previewCore,
+        before: { recordedProductQuantity: product.quantity, openingStatus: setup.status, balanceExists: false },
+        after: { verifiedCurrentBalance: input.physicalBaseQuantity, productQuantity: input.physicalBaseQuantity, openingStatus: "verified" },
+        previewFingerprint,
+        committed: false,
+        uncertain: false
+      }
+    };
+  }
+
+  async function previewReconciliation(request) {
+    const uid = request.auth?.uid;
+    if (!uid) fail("unauthenticated", "Sign in before previewing opening-stock reconciliation.");
+    const input = reconciliationInput(request.data);
+    return db.runTransaction(async (transaction) => reconciliationSnapshot(transaction, uid, input).then((value) => value.preview));
+  }
+
+  async function confirmReconciliation(request) {
+    const uid = request.auth?.uid;
+    if (!uid) fail("unauthenticated", "Sign in before confirming opening-stock reconciliation.");
+    const input = reconciliationInput(request.data, { confirmation: true });
+    const requestHash = hash(`${uid}\u0000${input.idempotencyKey}`);
+    const confirmationFingerprint = hash(JSON.stringify({
+      productId: input.productId, expectedSetupRevision: input.expectedSetupRevision,
+      expectedProductQuantity: input.expectedProductQuantity, packaging: input.packaging,
+      physicalBaseQuantity: input.physicalBaseQuantity, receiptDecisions: input.receiptDecisions,
+      explanation: input.explanation, expectedPreviewFingerprint: input.expectedPreviewFingerprint
+    }));
+    const requestRef = db.collection("openingStockReconciliationRequests").doc(requestHash);
+    return db.runTransaction(async (transaction) => {
+      const [profileDoc, existingDoc] = await Promise.all([transaction.get(db.collection("users").doc(uid)), transaction.get(requestRef)]);
+      if (!activeAdmin(profileDoc.exists ? profileDoc.data() : null)) fail("permission-denied", "Only an active Admin can reconcile recorded opening stock.");
+      if (!existingDoc.exists) return null;
+      const existing = existingDoc.data() || {};
+      if (existing.uid !== uid || existing.confirmationFingerprint !== confirmationFingerprint || !existing.response) {
+        fail("already-exists", "This reconciliation idempotency key was already used with a different confirmation.");
+      }
+      return existing.response;
+    }).then(async (recovered) => {
+      if (recovered) return recovered;
+      return db.runTransaction(async (transaction) => {
+        const existingDoc = await transaction.get(requestRef);
+        if (existingDoc.exists) {
+          const existing = existingDoc.data() || {};
+          if (existing.uid !== uid || existing.confirmationFingerprint !== confirmationFingerprint || !existing.response) {
+            fail("already-exists", "This reconciliation idempotency key was already used with a different confirmation.");
+          }
+          return existing.response;
+        }
+        const snapshot = await reconciliationSnapshot(transaction, uid, input);
+        if (snapshot.preview.previewFingerprint !== input.expectedPreviewFingerprint) {
+          workflowFailure("aborted", "The reconciliation evidence changed. Reload the before/after preview; no change was committed.", {
+            condition: "stale_preview", resolver: "an active Admin", destination: "Opening Stock → Reconciliation required"
+          });
+        }
+        const reconciledBy = actor(snapshot.profile, uid);
+        const committedAt = new Date().toISOString();
+        const approved = validateSetup(persistedSetupInput(input.productId, snapshot.setup));
+        const balance = {
+          productId: input.productId, schemaVersion: 1, inventoryMode: "legacy",
+          reconciliation: true, totalBaseQuantity: input.physicalBaseQuantity,
+          remainingBaseQuantity: input.physicalBaseQuantity, baseUnit: input.packaging.baseUnit,
+          bulkEnabled: input.packaging.bulkEnabled, bulkUnit: input.packaging.bulkUnit,
+          unitsPerBulk: input.packaging.unitsPerBulk, costStatus: "unknown",
+          batches: input.physicalBaseQuantity === 0 ? [] : [{
+            id: `OR-${hash(`${input.productId}\u0000${input.expectedSetupRevision}`).slice(0, 24)}`,
+            reference: "Reconciled physical count", baseQuantity: input.physicalBaseQuantity,
+            remainingBaseQuantity: input.physicalBaseQuantity, inventoryStatus: "active", expiryDate: null, costStatus: "unknown"
+          }],
+          confirmedBy: reconciledBy, confirmedAt: committedAt
+        };
+        const audit = {
+          productId: input.productId, status: "confirmed", setupRevisionBefore: snapshot.setup.revision,
+          recordedProductQuantityBefore: snapshot.product.quantity,
+          physicalBaseQuantity: input.physicalBaseQuantity,
+          varianceBaseQuantity: input.physicalBaseQuantity - snapshot.product.quantity,
+          packaging: input.packaging, explanation: input.explanation,
+          receiptDecisions: snapshot.receiptDecisions, anomalySummary: snapshot.anomalySummary,
+          reconciledBy, reconciledAt: committedAt,
+          // Explicit invariant for reports and future repair tools.
+          receiptQuantitiesAddedToBalance: false,
+          physicalCountInferredFromCatalog: false
+        };
+        transaction.set(db.collection("openingStockBalances").doc(input.productId), { ...balance, serverConfirmedAt: FieldValue.serverTimestamp() });
+        transaction.update(db.collection("products").doc(input.productId), {
+          quantity: input.physicalBaseQuantity, baseUnit: approved.baseUnit,
+          sellingPrice: approved.basePricePesewas / 100,
+          packagingNeedsReview: false, bulkEnabled: approved.bulkEnabled,
+          bulkSellingPrice: approved.bulkEnabled ? approved.bulkPricePesewas / 100 : null,
+          ...(approved.bulkEnabled
+            ? { bulkUnit: approved.bulkUnit, unitsPerBulk: approved.unitsPerBulk }
+            : { bulkUnit: null, unitsPerBulk: null }),
+          updatedAt: FieldValue.serverTimestamp(), updatedBy: reconciledBy.uid
+        });
+        transaction.update(db.collection("openingStockProducts").doc(input.productId), {
+          status: "verified", revision: snapshot.setup.revision + 1,
+          verifiedBy: reconciledBy, verifiedAt: FieldValue.serverTimestamp(),
+          reconciliationRequired: false, reconciliationId: requestHash,
+          updatedAt: FieldValue.serverTimestamp(), updatedBy: reconciledBy
+        });
+        transaction.set(db.collection("openingStockReconciliations").doc(input.productId), { ...audit, serverReconciledAt: FieldValue.serverTimestamp() });
+        const response = { committed: true, uncertain: false, reconciliation: { ...audit, balance } };
+        transaction.set(requestRef, { uid, previewFingerprint: input.expectedPreviewFingerprint, confirmationFingerprint, response, createdAt: committedAt, serverCreatedAt: FieldValue.serverTimestamp() });
+        return response;
+      });
+    });
+  }
+
   async function startCount(request) {
     const uid = request.auth?.uid;
     if (!uid) fail("unauthenticated", "Sign in before starting an opening-stock count.");
@@ -1367,6 +1636,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
   }
 
   return { configureProduct, quoteSale, submitSale, startCount, cancelCount, confirmCount,
+    previewReconciliation, confirmReconciliation,
     provisionalEligibility, quoteProvisionalSale, submitProvisionalSale, reviewProvisionalProduct,
     submitVerifiedReceipt, approveVerifiedReceipt };
 
