@@ -105,3 +105,81 @@ test("Sunday cycle remains Africa/Accra based and admin schedule changes are con
   await service.updateWeeklySchedule(request("admin", { scheduledWeekday: 1 }));
   assert.equal(db.documents.get("settings/weeklyStocktaking").scheduledWeekday, 1);
 });
+
+
+test("reconciled stock ignores superseded history and deducts current allocations once", async () => {
+  const { db, service } = setup({
+    "products/water": {
+      name: "Water", category: "Water", active: true,
+      baseUnit: "Bottle", bulkUnit: "Carton", unitsPerBulk: 12,
+      quantity: 51, costPrice: 2
+    },
+    "stockReceipts/water": {
+      productId: "water", batchId: "historical-batch",
+      quantityReceived: 103
+    },
+    "openingStockProducts/water": {
+      productId: "water", status: "verified",
+      reconciliationId: "reconciliation-1"
+    },
+    "openingStockBalances/water": {
+      productId: "water", reconciliation: true,
+      totalBaseQuantity: 60,
+      batches: [{
+        id: "OR-count", baseQuantity: 60,
+        inventoryStatus: "active"
+      }]
+    },
+    "openingStockReconciliations/water": {
+      productId: "water", status: "confirmed",
+      physicalCountInferredFromCatalog: false,
+      receiptQuantitiesAddedToBalance: false,
+      reconciledAt: "2026-01-03T12:00:00.000Z",
+      receiptDecisions: [{ receiptId: "water", includedInAudit: true }],
+      sourceBoundary: {
+        reconciliationRequestId: "reconciliation-1",
+        supersededReceiptIds: ["water"]
+      }
+    },
+    "sales/before-count": {
+      createdAt: "2026-01-02T12:00:00.000Z",
+      items: [{
+        productId: "water",
+        batchAllocations: [{ batchId: "historical-batch", quantity: 8 }]
+      }]
+    },
+    "stockAdjustments/before-count": {
+      productId: "water", effectDirection: "decrease",
+      createdAt: "2026-01-02T13:00:00.000Z",
+      batchAllocations: [{ batchId: "historical-batch", quantity: 2 }]
+    },
+    "sales/after-count": {
+      committedAt: "2026-01-04T10:00:00.000Z",
+      items: [{
+        productId: "water",
+        batchAllocations: [{ batchId: "OR-count", quantity: 9 }]
+      }]
+    }
+  });
+
+  const data = {
+    idempotencyKey: "reconciled-adjustment-regression-1",
+    productId: "water", batchId: "",
+    adjustmentType: "Damaged", quantity: 1, unit: "Bottle",
+    reason: "One broken bottle", location: "Shop",
+    occurredAt: "2026-01-04T11:00"
+  };
+
+  const first = await service.recordLegacyAdjustment(request("keeper", data));
+  assert.equal(first.committed, true);
+  assert.equal(db.documents.get("products/water").quantity, 50);
+  assert.equal(first.adjustment.batchAllocations.length, 1);
+  assert.equal(first.adjustment.batchAllocations[0].batchId, "OR-count");
+  assert.equal(first.adjustment.batchAllocations[0].quantity, 1);
+  assert.deepEqual(
+    await service.recordLegacyAdjustment(request("keeper", data)),
+    first
+  );
+  assert.equal(db.documents.get("products/water").quantity, 50);
+  assert.equal(db.documents.get("stockReceipts/water").quantityReceived, 103);
+});

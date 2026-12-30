@@ -1,5 +1,7 @@
 "use strict";
 
+const { assertCoordinatorCaller, readCoordinatorFence } = require("./coordinatedComponentFence");
+
 const crypto = require("node:crypto");
 const { createSaleTaxHelpers } = require("./saleTaxHelpers");
 const { validatePaymentDetails } = require("./paymentDetails");
@@ -837,6 +839,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     const uid = request.auth?.uid;
     if (!uid) fail("unauthenticated", "Sign in before completing a sale.");
     const input = submitInput(request.data);
+    assertCoordinatorCaller(request, input.idempotencyKey, fail);
 
     const fingerprint = hash(JSON.stringify({ ...input.quoteData, payment: input.payment, expectedQuoteFingerprint: input.expectedQuoteFingerprint }));
     const requestRef = db.collection("openingStockSaleRequests").doc(hash(`${uid}\u0000${input.idempotencyKey}`));
@@ -869,6 +872,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     }
 
     return db.runTransaction(async (transaction) => {
+      await readCoordinatorFence({ transaction, db, request, uid, type: "opening", key: input.idempotencyKey, quoteFingerprint: input.expectedQuoteFingerprint, fail });
       const existing = await transaction.get(requestRef);
       if (existing.exists) {
         const saved = existing.data() || {};
@@ -1203,7 +1207,18 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
           reconciledBy, reconciledAt: committedAt,
           // Explicit invariant for reports and future repair tools.
           receiptQuantitiesAddedToBalance: false,
-          physicalCountInferredFromCatalog: false
+          physicalCountInferredFromCatalog: false,
+          // This is an ID-based provenance boundary, not a date cutoff. Every
+          // receipt observed for the reconciliation is historical evidence for
+          // the physical count, including a delivery the reviewer chose to
+          // mention in the explanation. Later approved opening deliveries are
+          // separately identified by their server-owned request IDs.
+          sourceBoundary: {
+            schemaVersion: 1,
+            reconciliationRequestId: requestHash,
+            setupRevisionBefore: snapshot.setup.revision,
+            supersededReceiptIds: snapshot.receiptDecisions.map((entry) => entry.receiptId)
+          }
         };
         transaction.set(db.collection("openingStockBalances").doc(input.productId), { ...balance, serverConfirmedAt: FieldValue.serverTimestamp() });
         transaction.update(db.collection("products").doc(input.productId), {
@@ -1333,6 +1348,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     const uid = request.auth?.uid;
     if (!uid) fail("unauthenticated", "Sign in before completing a sale.");
     const input = provisionalSubmitInput(request.data);
+    assertCoordinatorCaller(request, input.idempotencyKey, fail);
     const fingerprint = hash(JSON.stringify({ ...input.quoteData, payment: input.payment, expectedQuoteFingerprint: input.expectedQuoteFingerprint,
       authorizeEnteredPrices: input.authorizeEnteredPrices }));
     const requestHash = hash(`${uid}\u0000${input.idempotencyKey}`);
@@ -1355,6 +1371,7 @@ function createOpeningStockService({ db, FieldValue, HttpsError }) {
     }
 
     return db.runTransaction(async (transaction) => {
+      await readCoordinatorFence({ transaction, db, request, uid, type: "provisional", key: input.idempotencyKey, quoteFingerprint: input.expectedQuoteFingerprint, fail });
       const existing = await transaction.get(requestRef);
       if (existing.exists) {
         const saved = existing.data() || {};

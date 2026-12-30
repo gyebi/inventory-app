@@ -63,6 +63,7 @@ confirmation displays one combined server total and no sale has appeared yet.
 - MoMo: start a fresh three-line basket, choose MoMo before Review, confirm the
   displayed final amount, complete, and print.
 - Cash + MoMo: start a fresh basket, choose Cash + MoMo before Review, enter
+
   GHS 10.00 MoMo and enough cash for the displayed balance, complete, and
   print.
 

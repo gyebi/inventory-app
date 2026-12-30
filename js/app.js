@@ -18,6 +18,7 @@ import {
   fetchStockAdjustmentsFromCloud,
   fetchOpeningStockProductsFromCloud,
   fetchOpeningStockBalancesFromCloud,
+  fetchOpeningStockReconciliationsFromCloud,
   fetchOpeningStockReceiptRequestsFromCloud,
   fetchWeeklyStocktakingSettingsFromCloud,
   fetchStockBatchesFromCloud,
@@ -36,6 +37,7 @@ import {
   listenToOpeningStockProducts,
   listenToProvisionalOpeningStockProducts,
   listenToOpeningStockBalances,
+  listenToOpeningStockReconciliations,
   listenToOpeningStockReceiptRequests,
   listenToStocktakeSessions,
   listenToWeeklyStocktakingSettings,
@@ -70,6 +72,7 @@ import { resolvePersistedProductSellingPrice } from "./services/productPriceReso
 import { getPasswordResetResult, validatePasswordResetEmail } from "./services/passwordRecoveryCore.js";
 import { createPasswordRecoveryRequestGate, wirePasswordRecoveryReturnAction } from "./services/passwordRecoveryUi.js";
 import { createPasswordChangeFlow } from "./services/passwordChangeCore.js";
+import provenance from "../functions/shared/legacyInventoryProvenance.cjs";
 
 
 const app = document.getElementById("app");
@@ -92,7 +95,9 @@ const defaultState = {
   openingStockProducts: [],
   provisionalOpeningStockProducts: [],
   openingStockBalances: [],
+  openingStockReconciliations: [],
   openingStockReceiptRequests: [],
+  legacyInventoryIssues: [],
   stocktakeSessions: [],
   weeklyStocktakingSettings: null,
   priceChanges: [],
@@ -128,6 +133,7 @@ let stopStockAdjustmentsListener = null;
 let stopOpeningStockProductsListener = null;
 let stopProvisionalOpeningStockProductsListener = null;
 let stopOpeningStockBalancesListener = null;
+let stopOpeningStockReconciliationsListener = null;
 let stopOpeningStockReceiptRequestsListener = null;
 let stopStocktakeSessionsListener = null;
 let stopWeeklyStocktakingSettingsListener = null;
@@ -407,7 +413,6 @@ function canSyncAllUsers() {
 
 function rebuildStockFromCloudReceipts() {
   const productsById = new Map(state.products.map((product) => [product.id, product]));
-  const isLegacyReceipt = (receipt) => shouldUseLegacyStockReconstruction(productsById.get(receipt.productId));
   const soldByBatch = new Map();
   const adjustedByBatch = new Map();
   const stocktakeSurpluses = [];
@@ -460,51 +465,79 @@ function rebuildStockFromCloudReceipts() {
     }
   });
 
-  const receiptStock = state.stockReceipts.filter(isLegacyReceipt).map((receipt) => {
-    const originalQuantity = Number(receipt.quantityReceived || 0);
-    const soldQuantity = soldByBatch.get(receipt.batchId) || 0;
-    const adjustedQuantity = adjustedByBatch.get(receipt.batchId) || 0;
+  const balancesByProduct = new Map((state.openingStockBalances || []).map((balance) => [balance.productId, balance]));
+  const reconciliationsByProduct = new Map((state.openingStockReconciliations || []).map((audit) => [audit.productId, audit]));
+  const setupsByProduct = new Map((state.openingStockProducts || []).map((setup) => [setup.productId, setup]));
+  const productIds = new Set([...(state.stockReceipts || []).map((receipt) => receipt.productId), ...balancesByProduct.keys()]);
+  const receiptStock = [];
+  const openingBalanceStock = [];
+  const provenanceIssues = [];
 
-    return {
-      id: receipt.batchId,
-      productId: receipt.productId,
-      productName: receipt.product,
-      quantity: Math.max(originalQuantity - soldQuantity - adjustedQuantity, 0),
-      bulkQuantityReceived: Number(receipt.bulkQuantityReceived ?? receipt.bulkUnitsReceived ?? 0),
-      bulkUnitsReceived: Number(receipt.bulkUnitsReceived ?? receipt.bulkQuantityReceived ?? 0),
-      looseBaseQuantityReceived: Number(receipt.looseBaseQuantityReceived ?? 0),
-      baseUnitsReceived: Number(receipt.baseUnitsReceived ?? receipt.quantityReceived ?? 0),
-      unitsPerBulk: Number(receipt.unitsPerBulk ?? productsById.get(receipt.productId)?.unitsPerBulk ?? 1),
-      receivedQuantityBreakdown: receipt.receivedQuantityBreakdown || null,
-      receivedBy: receipt.receivedBy || "",
-      supplier: receipt.supplier || "",
-      invoiceDetails: receipt.invoiceDetails || "",
-      receivedAt: receipt.receivedAt || null,
-      expiryDate: receipt.expiryDate || "",
-      paymentStatus: receipt.paymentStatus || "",
-      unitCost: Number(receipt.unitCost || 0),
-      unitSellingPrice: Number(receipt.unitSellingPrice || 0),
-      bulkSellingPrice: Number(receipt.bulkSellingPrice || 0),
-      totalLandedCost: Number(receipt.totalLandedCost || receipt.lineTotal || 0)
-    };
-  });
-
-  const openingBalanceStock = (state.openingStockBalances || []).flatMap((balance) => {
-    const product = productsById.get(balance.productId);
-    if (!shouldUseLegacyStockReconstruction(product)) return [];
-    return (balance.batches || []).map((batch) => ({
-      id: batch.id,
-      productId: balance.productId,
-      productName: product?.name || balance.productId,
+  productIds.forEach((productId) => {
+    const product = productsById.get(productId);
+    if (!shouldUseLegacyStockReconstruction(product)) return;
+    const balance = balancesByProduct.get(productId) || null;
+    const sources = provenance.deriveLegacyInventorySources({
+      productId,
+      receipts: state.stockReceipts || [],
+      openingBalance: balance,
+      reconciliation: reconciliationsByProduct.get(productId) || null,
+      openingSetup: setupsByProduct.get(productId) || null,
+      receiptRequests: state.openingStockReceiptRequests || []
+    });
+    sources.issues.forEach((issue) => provenanceIssues.push({ productId, ...issue }));
+    const historicalBatchIds = new Set(
+      sources.historicalReceipts.map((receipt) => receipt.batchId).filter(Boolean)
+    );
+    const audit = reconciliationsByProduct.get(productId) || null;
+    const movements = [...(state.sales || []), ...(state.stockAdjustments || [])];
+    movements.forEach((movement) => {
+      const allocations = [
+        ...(movement.batchAllocations || []),
+        ...(movement.items || []).flatMap((item) => item.batchAllocations || [])
+      ];
+      if (movement.productId === productId && movement.batchId &&
+          !(movement.batchAllocations || []).length) {
+        allocations.push({ batchId: movement.batchId });
+      }
+      if (allocations.some((allocation) => historicalBatchIds.has(allocation?.batchId)) &&
+          !provenance.isSupersededHistoricalAllocation(movement, audit)) {
+        provenanceIssues.push({
+          productId,
+          code: "superseded_allocation_requires_review",
+          message: "A movement against stock replaced by the physical count is later than, or cannot be placed before, that count. Ask an Admin to review the stock history."
+        });
+      }
+    });
+    sources.activeReceipts.forEach((receipt) => {
+      const originalQuantity = Number(receipt.quantityReceived || 0);
+      const soldQuantity = soldByBatch.get(receipt.batchId) || 0;
+      const adjustedQuantity = adjustedByBatch.get(receipt.batchId) || 0;
+      receiptStock.push({
+        id: receipt.batchId,
+        productId: receipt.productId,
+        productName: receipt.product,
+        quantity: Math.max(originalQuantity - soldQuantity - adjustedQuantity, 0),
+        bulkQuantityReceived: Number(receipt.bulkQuantityReceived ?? receipt.bulkUnitsReceived ?? 0),
+        bulkUnitsReceived: Number(receipt.bulkUnitsReceived ?? receipt.bulkQuantityReceived ?? 0),
+        looseBaseQuantityReceived: Number(receipt.looseBaseQuantityReceived ?? 0),
+        baseUnitsReceived: Number(receipt.baseUnitsReceived ?? receipt.quantityReceived ?? 0),
+        unitsPerBulk: Number(receipt.unitsPerBulk ?? product?.unitsPerBulk ?? 1),
+        receivedQuantityBreakdown: receipt.receivedQuantityBreakdown || null,
+        receivedBy: receipt.receivedBy || "", supplier: receipt.supplier || "", invoiceDetails: receipt.invoiceDetails || "",
+        receivedAt: receipt.receivedAt || null, expiryDate: receipt.expiryDate || "", paymentStatus: receipt.paymentStatus || "",
+        unitCost: Number(receipt.unitCost || 0), unitSellingPrice: Number(receipt.unitSellingPrice || 0),
+        bulkSellingPrice: Number(receipt.bulkSellingPrice || 0), totalLandedCost: Number(receipt.totalLandedCost || receipt.lineTotal || 0),
+        sourceProvenance: sources.reconciled ? "approved_post_reconciliation_delivery" : "legacy_receipt"
+      });
+    });
+    sources.openingBatches.forEach((batch) => openingBalanceStock.push({
+      id: batch.id, productId, productName: product?.name || productId,
       quantity: Math.max(Number(batch.baseQuantity || 0) - (soldByBatch.get(batch.id) || 0) - (adjustedByBatch.get(batch.id) || 0), 0),
-      unitsPerBulk: Number(balance.unitsPerBulk || product?.unitsPerBulk || 1),
-      receivedAt: balance.confirmedAt || null,
-      expiryDate: "",
-      inventoryStatus: batch.inventoryStatus || "active",
-      openingStockBalance: true,
-      costStatus: "unknown",
-      unitCost: null,
-      totalLandedCost: null
+      unitsPerBulk: Number(balance?.unitsPerBulk || product?.unitsPerBulk || 1), receivedAt: balance?.confirmedAt || null,
+      expiryDate: "", inventoryStatus: batch.inventoryStatus || "active", openingStockBalance: true,
+      costStatus: "unknown", unitCost: null, totalLandedCost: null,
+      sourceProvenance: sources.reconciled ? "confirmed_reconciliation_count" : "confirmed_opening_count"
     }));
   });
 
@@ -538,13 +571,18 @@ function rebuildStockFromCloudReceipts() {
     }));
 
   state.stock = [...receiptStock, ...openingBalanceStock, ...syntheticStock, ...stocktakeSurpluses];
+  state.legacyInventoryIssues = provenanceIssues;
   syncProductSellingPricesFromStock();
 
-  state.products.forEach((product) => {
-    if (shouldUseLegacyStockReconstruction(product)) {
-      product.quantity = getSellableStockQuantity(product.id);
-    }
-  });
+  // Cloud catalog quantities remain server-owned. Display availability
+  // is calculated separately from validated inventory sources.
+  if (!state.settings?.useCloudProducts) {
+    state.products.forEach((product) => {
+      if (shouldUseLegacyStockReconstruction(product)) {
+        product.quantity = getSellableStockQuantity(product.id);
+      }
+    });
+  }
 }
 
 function getPriceReferenceTime(entry) {
@@ -658,6 +696,7 @@ function replaceStockAdjustments(adjustments = []) {
 
 function replaceOpeningStockProducts(products = []) {
   state.openingStockProducts = Array.isArray(products) ? products : [];
+  rebuildStockFromCloudReceipts();
   saveState();
 }
 
@@ -671,8 +710,14 @@ function replaceOpeningStockBalances(balances = []) {
   rebuildStockFromCloudReceipts();
   saveState();
 }
+function replaceOpeningStockReconciliations(reconciliations = []) {
+  state.openingStockReconciliations = Array.isArray(reconciliations) ? reconciliations : [];
+  rebuildStockFromCloudReceipts();
+  saveState();
+}
 function replaceOpeningStockReceiptRequests(requests = []) {
   state.openingStockReceiptRequests = Array.isArray(requests) ? requests : [];
+  rebuildStockFromCloudReceipts();
   saveState();
 }
 
@@ -772,6 +817,10 @@ function stopCloudListeners() {
     stopOpeningStockBalancesListener();
     stopOpeningStockBalancesListener = null;
   }
+  if (stopOpeningStockReconciliationsListener) {
+    stopOpeningStockReconciliationsListener();
+    stopOpeningStockReconciliationsListener = null;
+  }
   if (stopOpeningStockReceiptRequestsListener) {
     stopOpeningStockReceiptRequestsListener();
     stopOpeningStockReceiptRequestsListener = null;
@@ -812,6 +861,7 @@ async function startCloudProductSync({ forceReplaceProducts = false } = {}) {
     "Stock adjustment",
     "Opening-stock setup",
     "Opening-stock balance",
+    "Opening-stock reconciliation",
     "Opening-stock delivery",
     "Stocktake session",
     "Stocktaking schedule",
@@ -827,7 +877,7 @@ async function startCloudProductSync({ forceReplaceProducts = false } = {}) {
 
   const syncUsers = canSyncAllUsers();
 
-  const [cloudProducts, cloudPriceChanges, cloudReceipts, cloudSales, cloudAdjustments, cloudOpeningStockProducts, cloudOpeningStockBalances, cloudOpeningStockReceiptRequests, cloudWeeklyStocktakingSettings, cloudStockBatches, cloudUsers, cloudSuppliers, cloudSupplierPayments] = await Promise.all([
+  const [cloudProducts, cloudPriceChanges, cloudReceipts, cloudSales, cloudAdjustments, cloudOpeningStockProducts, cloudOpeningStockBalances, cloudOpeningStockReconciliations, cloudOpeningStockReceiptRequests, cloudWeeklyStocktakingSettings, cloudStockBatches, cloudUsers, cloudSuppliers, cloudSupplierPayments] = await Promise.all([
     fetchProductsFromCloud(),
     fetchPriceChangesFromCloud(),
     fetchStockReceiptsFromCloud(),
@@ -835,6 +885,7 @@ async function startCloudProductSync({ forceReplaceProducts = false } = {}) {
     fetchStockAdjustmentsFromCloud(),
     fetchOpeningStockProductsFromCloud(),
     fetchOpeningStockBalancesFromCloud(),
+    fetchOpeningStockReconciliationsFromCloud(),
     fetchOpeningStockReceiptRequestsFromCloud(),
     fetchWeeklyStocktakingSettingsFromCloud(),
     fetchStockBatchesFromCloud(),
@@ -853,6 +904,7 @@ async function startCloudProductSync({ forceReplaceProducts = false } = {}) {
   replaceStockAdjustments(cloudAdjustments);
   replaceOpeningStockProducts(cloudOpeningStockProducts);
   replaceOpeningStockBalances(cloudOpeningStockBalances);
+  replaceOpeningStockReconciliations(cloudOpeningStockReconciliations);
   replaceOpeningStockReceiptRequests(cloudOpeningStockReceiptRequests);
   replaceWeeklyStocktakingSettings(cloudWeeklyStocktakingSettings);
   replaceAuthoritativeStockBatches(cloudStockBatches);
@@ -954,6 +1006,13 @@ async function startCloudProductSync({ forceReplaceProducts = false } = {}) {
       markCloudUpdated("Opening-stock balance synced", { listenerName: "Opening-stock balance", fromCache: metadata.fromCache });
     },
     (error) => handleCloudListenerError("Opening-stock balance", error)
+  );
+  stopOpeningStockReconciliationsListener = listenToOpeningStockReconciliations(
+    (reconciliations, metadata) => {
+      replaceOpeningStockReconciliations(reconciliations);
+      markCloudUpdated("Opening-stock reconciliation synced", { listenerName: "Opening-stock reconciliation", fromCache: metadata.fromCache });
+    },
+    (error) => handleCloudListenerError("Opening-stock reconciliation", error)
   );
   stopOpeningStockReceiptRequestsListener = listenToOpeningStockReceiptRequests(
     (requests, metadata) => { replaceOpeningStockReceiptRequests(requests); markCloudUpdated("Opening-stock deliveries synced", { listenerName: "Opening-stock delivery", fromCache: metadata.fromCache }); },
@@ -1847,6 +1906,11 @@ function getDisplayStockBatches() {
 }
 
 function getSellableBatches(productId) {
+  const product = state.products.find((candidate) => candidate.id === productId);
+  if (!isAuthoritativeV2Product(product) &&
+      (state.legacyInventoryIssues || []).some((issue) => issue.productId === productId)) {
+    return [];
+  }
   return getBatchesByProductId(productId).filter((batch) => !isBatchExpired(batch.expiryDate) && (!batch.inventoryStatus || batch.inventoryStatus === "active"));
 }
 

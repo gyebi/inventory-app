@@ -1,5 +1,7 @@
 "use strict";
 
+const { assertCoordinatorCaller, readCoordinatorFence } = require("./coordinatedComponentFence");
+
 // The browser legacy checkout predates callable sales.  This small adapter is
 // intentionally *not* a batch ledger: it retains the legacy product quantity
 // and cost model, but gives a coordinator an idempotent, server-owned write.
@@ -7,6 +9,7 @@ const crypto = require("node:crypto");
 const { createSaleTaxHelpers } = require("./saleTaxHelpers");
 const { approvedLegacyUnitPricePesewas, approvedOpeningUnitPricePesewas, matchesVerifiedOpeningSetup } = require("./legacyPriceRules");
 const { paymentLabel, validatePaymentDetails } = require("./paymentDetails");
+const { deriveLegacyInventorySources, isSupersededHistoricalAllocation } = require("../shared/legacyInventoryProvenance.cjs");
 
 function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = () => new Date() }) {
   const fail = (code, message) => { throw new HttpsError(code, message); };
@@ -42,19 +45,44 @@ function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = 
   async function legacyBatches(transaction, productId, product) {
     // This is the existing legacy reconstruction model (receipts/opening
     // balances less recorded allocations), not an authoritative batch ledger.
-    const [receipts, sales, adjustments, opening] = await Promise.all([
+    const [receipts, sales, adjustments, opening, reconciliation, openingSetup, receiptRequests] = await Promise.all([
       transaction.get(db.collection("stockReceipts").where("productId", "==", productId)),
       transaction.get(db.collection("sales")),
       transaction.get(db.collection("stockAdjustments").where("productId", "==", productId)),
-      transaction.get(db.collection("openingStockBalances").doc(productId))
+      transaction.get(db.collection("openingStockBalances").doc(productId)),
+      transaction.get(db.collection("openingStockReconciliations").doc(productId)),
+      transaction.get(db.collection("openingStockProducts").doc(productId)),
+      transaction.get(db.collection("openingStockReceiptRequests").where("productId", "==", productId))
     ]);
+    const sources = deriveLegacyInventorySources({
+      productId,
+      receipts: receipts.docs.map((entry) => ({ id: entry.ref.path.split("/").pop(), ...(entry.data() || {}) })),
+      openingBalance: opening.exists ? opening.data() : null,
+      reconciliation: reconciliation.exists ? reconciliation.data() : null,
+      openingSetup: openingSetup.exists ? openingSetup.data() : null,
+      receiptRequests: receiptRequests.docs.map((entry) => ({ id: entry.ref.path.split("/").pop(), ...(entry.data() || {}) }))
+    });
+    if (sources.issues.length) fail("failed-precondition", "Reconciled inventory provenance needs review before checkout.");
     const batches = new Map();
-    receipts.docs.forEach((entry) => { const value = entry.data() || {}; if (value.batchId) batches.set(value.batchId, { id: value.batchId, quantity: Number(value.quantityReceived || 0), expiryDate: value.expiryDate || "", receivedAt: value.receivedAt || "", costStatus: value.costStatus, unitCost: Number(value.unitCost || 0) }); });
-    if (opening.exists) (opening.data()?.batches || []).forEach((entry) => { if (entry?.id) batches.set(entry.id, { id: entry.id, quantity: Number(entry.baseQuantity || 0), expiryDate: "", receivedAt: "", costStatus: "unknown", unitCost: null }); });
+    sources.activeReceipts.forEach((value) => { if (value.batchId) batches.set(value.batchId, { id: value.batchId, quantity: Number(value.quantityReceived || 0), expiryDate: value.expiryDate || "", receivedAt: value.receivedAt || "", costStatus: value.costStatus, unitCost: Number(value.unitCost || 0) }); });
+    sources.openingBatches.forEach((entry) => { if (entry?.id) batches.set(entry.id, { id: entry.id, quantity: Number(entry.baseQuantity || 0), expiryDate: "", receivedAt: "", costStatus: "unknown", unitCost: null }); });
     if (!batches.size && Number(product.quantity || 0) > 0) batches.set(`cloud_initial_${productId}`, { id: `cloud_initial_${productId}`, quantity: Number(product.quantity || 0), expiryDate: "", receivedAt: "", costStatus: "known", unitCost: Number(product.costPrice || 0) });
-    const deduct = (allocation) => { const batch = batches.get(allocation?.batchId); if (batch) batch.quantity -= Number(allocation.quantity ?? allocation.baseQuantity ?? 0); };
-    sales.docs.forEach((entry) => (entry.data()?.items || []).forEach((item) => (item.batchAllocations || []).forEach(deduct)));
-    adjustments.docs.forEach((entry) => { const value = entry.data() || {}; if (value.effectDirection !== "increase") (value.batchAllocations || []).forEach(deduct); });
+    const historicalBatchIds = new Set(sources.historicalReceipts.map((entry) => entry.batchId));
+    const deduct = (allocation, movement) => {
+      if (historicalBatchIds.has(allocation?.batchId)) {
+        const audit = reconciliation.exists ? reconciliation.data() : null;
+        if (isSupersededHistoricalAllocation(movement, audit)) return;
+        fail("failed-precondition", "An allocation against superseded stock is later than, or cannot be placed before, the confirmed count. Review its history before continuing.");
+      }
+      const batch = batches.get(allocation?.batchId); if (batch) batch.quantity -= Number(allocation.quantity ?? allocation.baseQuantity ?? 0);
+    };
+    sales.docs.forEach((entry) => {
+      const movement = entry.data() || {};
+      (movement.items || []).forEach((item) =>
+        (item.batchAllocations || []).forEach((allocation) =>
+          deduct(allocation, movement)));
+    });
+    adjustments.docs.forEach((entry) => { const value = entry.data() || {}; if (value.effectDirection !== "increase") (value.batchAllocations || []).forEach((allocation) => deduct(allocation, value)); });
     const values = [...batches.values()];
     if (values.some((batch) => !Number.isFinite(batch.quantity) || batch.quantity < 0)) fail("failed-precondition", "Existing legacy receipt allocations cannot be reconciled. Repair the affected history before checkout.");
     return values;
@@ -125,7 +153,9 @@ function createCoordinatedLegacySaleService({ db, FieldValue, HttpsError, now = 
   async function submitLegacySale(request) {
     const uid = request.auth?.uid; if (!uid) fail("unauthenticated", "Sign in before completing a sale.");
     const parsed = input(request.data, true); const requestHash = hash(`${uid}\0${parsed.idempotencyKey}`); const requestRef = db.collection("legacySaleRequests").doc(requestHash); const saleRef = db.collection("sales").doc(`LEG-${requestHash.slice(0, 24)}`); const intent = hash(JSON.stringify(parsed));
+    assertCoordinatorCaller(request, parsed.idempotencyKey, fail);
     return db.runTransaction(async (transaction) => {
+      await readCoordinatorFence({ transaction, db, request, uid, type: "legacy", key: parsed.idempotencyKey, quoteFingerprint: parsed.expectedQuoteFingerprint, fail });
       const existing = await transaction.get(requestRef);
       if (existing.exists) { const saved = existing.data() || {}; if (saved.uid !== uid || saved.intent !== intent || !saved.response) fail("already-exists", "This stable sale identity was already used with a different intent."); return saved.response; }
       // Read the deterministic sale before writes too: recovery remains safe if

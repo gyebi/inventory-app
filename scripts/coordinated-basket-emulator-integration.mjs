@@ -125,6 +125,107 @@ try {
   assert.equal((await getDoc(doc(adminSeller.db, "products", firstEntry))).data()?.quantity, 0);
   assert.equal((await getDoc(doc(adminSeller.db, "openingStockBalances", firstEntry))).exists(), false);
 
+
+  // Reconciled inventory checkout regression.
+  // All records belong to the guarded demo emulator.
+  {
+    const productId = `coord-reconciled-${suffix}`;
+    const receiptId = `${productId}-history`;
+    const oldBatchId = `${productId}-old-batch`;
+    const currentBatchId = `${productId}-count`;
+    const reconciliationId = `${productId}-confirmation`;
+    const beforeCount = "2026-01-01T10:00:00.000Z";
+    const countTime = "2026-01-02T10:00:00.000Z";
+
+    await Promise.all([
+      admin.collection("products").doc(productId).set({
+        name: "Synthetic reconciled wine", active: true,
+        quantity: 60, baseUnit: "Bottle", bulkUnit: "Carton",
+        bulkEnabled: true, unitsPerBulk: 12,
+        sellingPrice: 15, bulkSellingPrice: 180,
+        packagingNeedsReview: false
+      }),
+      admin.collection("stockReceipts").doc(receiptId).set({
+        productId, batchId: oldBatchId,
+        quantityReceived: 103, receivedAt: beforeCount
+      }),
+      admin.collection("openingStockProducts").doc(productId).set({
+        productId, status: "verified", revision: 2,
+        baseUnit: "Bottle", bulkUnit: "Carton",
+        bulkEnabled: true, unitsPerBulk: 12,
+        basePricePesewas: 1500, bulkPricePesewas: 18000,
+        reconciliationId
+      }),
+      admin.collection("openingStockBalances").doc(productId).set({
+        productId, reconciliation: true, totalBaseQuantity: 60,
+        remainingBaseQuantity: 60, confirmedAt: countTime,
+        baseUnit: "Bottle", bulkUnit: "Carton", unitsPerBulk: 12,
+        batches: [{
+          id: currentBatchId, baseQuantity: 60,
+          remainingBaseQuantity: 60, inventoryStatus: "active"
+        }]
+      }),
+      admin.collection("openingStockReconciliations").doc(productId).set({
+        productId, status: "confirmed", reconciledAt: countTime,
+        physicalBaseQuantity: 60,
+        physicalCountInferredFromCatalog: false,
+        receiptQuantitiesAddedToBalance: false,
+        receiptDecisions: [{ receiptId, includedInAudit: true }],
+        sourceBoundary: {
+          reconciliationRequestId: reconciliationId,
+          supersededReceiptIds: [receiptId]
+        }
+      }),
+      admin.collection("sales").doc(`${productId}-old-sale`).set({
+        productId, createdAt: beforeCount,
+        items: [{
+          productId,
+          batchAllocations: [{ batchId: oldBatchId, quantity: 8 }]
+        }]
+      }),
+      admin.collection("stockAdjustments").doc(`${productId}-old-adjustment`).set({
+        productId, createdAt: beforeCount, effectDirection: "decrease",
+        batchAllocations: [{ batchId: oldBatchId, quantity: 2 }]
+      })
+    ]);
+
+    const routedQuote = await classify(cashier, [item(productId, 9, "base")]);
+    assert.equal(routedQuote.route, "legacy");
+    assert.equal(routedQuote.quote.sale.totalAmountPesewas, 13500);
+
+    const payload = {
+      idempotencyKey: `reconciled-checkout-${suffix}-0001`,
+      items: [item(productId, 9, "base")],
+      paymentMethod: "cash",
+      payment: { cashReceivedPesewas: 15000, momoAmountPesewas: 0 },
+      expectedQuoteFingerprint: routedQuote.quote.quoteFingerprint
+    };
+    const first = (await cashier.submitLegacy(payload)).data;
+    const replay = (await cashier.submitLegacy(payload)).data;
+
+    assert.equal(first.committed, true);
+    assert.equal(first.saleId, replay.saleId);
+    assert.deepEqual(first.sale, replay.sale);
+    assert.equal(first.sale.totalAmountPesewas, 13500);
+    assert(first.sale.payment, "confirmed payment must be saved");
+    assert.equal(first.sale.items[0].batchAllocations.length, 1);
+    assert.equal(first.sale.items[0].batchAllocations[0].batchId, currentBatchId);
+    assert.equal(first.sale.items[0].batchAllocations[0].quantity, 9);
+
+    const product = (await admin.collection("products").doc(productId).get()).data();
+    assert.equal(product.quantity, 51);
+    assert.equal(Math.floor(product.quantity / 12), 4);
+    assert.equal(product.quantity % 12, 3);
+    assert.equal(
+      (await admin.collection("stockReceipts").doc(receiptId).get()).data().quantityReceived,
+      103
+    );
+    const nextQuote = await classify(cashier, [item(productId, 1, "base")]);
+    assert.equal(nextQuote.route, "legacy");
+
+    console.log("Reconciled checkout passed: 60 - 9 = 51; original receipt preserved; retry deducted once.");
+  }
+
   // Ordinary legacy checkout uses the authoritative quote and a stable
   // idempotency key; a replay cannot cause a duplicate deduction.
   const ordinary = await provision(admin, `coord-ordinary-${suffix}`);
@@ -216,7 +317,12 @@ try {
   assert.equal(renewedFirst.version, 2);
   await expectReject(() => submit(cashier, firstPayload), "failed-precondition");
   const renewedFirstPayload = basket(firstPayload.attemptId, firstPayload.items, renewedFirst.version);
-  assert.equal((await submit(secondDevice, renewedFirstPayload)).status, "completed");
+  assert.equal(renewedFirst.paymentStatus, "quoted", "a changed total requires a new payment confirmation");
+  await expectReject(() => submit(secondDevice, renewedFirstPayload), "failed-precondition");
+  await confirm(secondDevice, renewedFirstPayload);
+  const renewedFirstDone = await submit(secondDevice, renewedFirstPayload);
+  assert.equal(renewedFirstDone.status, "completed");
+  assert.equal(renewedFirstDone.payment.totalPaidPesewas, renewedFirstDone.totalAmountPesewas, "renewed receipt payment matches its final total");
 
   // 2: the provisional revision changes after legacy and opening commit.
   const afterSecond = await provision(admin, `coord-after-second-${suffix}`);
@@ -230,7 +336,10 @@ try {
   const refreshedItems = secondPayload.items.map((entry) => entry.productId === afterSecond.provisional ? { ...entry, expectedRevision: 1 } : entry);
   const renewedSecond = await quote(cashier, basket(secondPayload.attemptId, refreshedItems));
   assert.equal(renewedSecond.version, 2);
-  assert.equal((await submit(cashier, basket(secondPayload.attemptId, refreshedItems, 2))).status, "completed");
+  const renewedSecondPayload = basket(secondPayload.attemptId, refreshedItems, 2);
+  await expectReject(() => submit(cashier, renewedSecondPayload), "failed-precondition");
+  await confirm(cashier, renewedSecondPayload);
+  assert.equal((await submit(cashier, renewedSecondPayload)).status, "completed");
 
   // 3 + 4: overlapping retries and a deliberately ignored first response use
   // exactly the same component identities. A replacement same-cashier session

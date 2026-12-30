@@ -24,6 +24,7 @@ const priceChangesCollection = collection(db, "priceChanges");
 const stockAdjustmentsCollection = collection(db, "stockAdjustments");
 const openingStockProductsCollection = collection(db, "openingStockProducts");
 const openingStockBalancesCollection = collection(db, "openingStockBalances");
+const openingStockReconciliationsCollection = collection(db, "openingStockReconciliations");
 const openingStockReceiptRequestsCollection = collection(db, "openingStockReceiptRequests");
 const secureSalesSettingsRef = doc(db, "settings", "secureSales");
 const weeklyStocktakingSettingsRef = doc(db, "settings", "weeklyStocktaking");
@@ -169,6 +170,15 @@ export async function fetchOpeningStockBalancesFromCloud() {
     return snapshot.docs.map((entry) => ({ id: entry.id, ...entry.data() }));
   } catch (error) {
     throw normalizeFirebaseError(error, "Unable to load opening-stock balances. Check your connection and try again.");
+  }
+}
+
+export async function fetchOpeningStockReconciliationsFromCloud() {
+  try {
+    const snapshot = await getDocs(query(openingStockReconciliationsCollection, limit(500)));
+    return snapshot.docs.map((entry) => ({ id: entry.id, ...entry.data() }));
+  } catch (error) {
+    throw normalizeFirebaseError(error, "Unable to load opening-stock reconciliation audits. Check your connection and try again.");
   }
 }
 

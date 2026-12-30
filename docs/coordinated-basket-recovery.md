@@ -1,3 +1,4 @@
+
 # Coordinated mixed-basket recovery
 
 `coordinated-basket-receipt/v1` is a legacy-mode checkout coordinator, not a sale and not a stock ledger. It creates one saved component sale per existing path: verified legacy first, then approved-but-uncounted, then provisional. The customer receipt is display-only and references those sales.

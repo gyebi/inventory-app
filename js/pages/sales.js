@@ -4,7 +4,7 @@ import { createSale, getCheckoutConfirmation } from "../services/salesService.js
 import { getUnresolvedSecureCheckout } from "../services/secureCheckoutService.js";
 import { getUnresolvedOpeningStockCheckout } from "../services/openingStockCheckoutService.js";
 import { checkProvisionalOpeningStockEligibility, getUnresolvedProvisionalOpeningStockCheckout } from "../services/provisionalOpeningStockCheckoutService.js";
-import { buildCombinedReceipt, cancelCoordinatedBasket, clearSavedCoordinatedBasket, confirmCoordinatedBasketPayment, discoverCoordinatedBaskets, getSavedCoordinatedBasket, quoteBasketCheckout, quoteCoordinatedBasket, submitCoordinatedBasket } from "../services/basketCoordinatorService.js";
+import { buildCombinedReceipt, cancelCoordinatedBasket, clearSavedCoordinatedBasket, confirmCoordinatedBasketPayment, discoverCoordinatedBaskets, getSavedCoordinatedBasket, quoteBasketCheckout, quoteCoordinatedBasket, refreshSavedCoordinatedBasket, submitCoordinatedBasket } from "../services/basketCoordinatorService.js";
 import { getUnresolvedLegacyCheckout, submitLegacyCheckout } from "../services/legacyCheckoutService.js";
 import { checkLegacyPosPrice, initializeLegacyProductPrice } from "../services/legacyPriceInitializationService.js";
 import { logAppError, toUserMessage } from "../utils/errorUtils.js";
@@ -791,7 +791,7 @@ function setSalePaymentMethod(method) {
 }
 
 function payablePesewas(confirmation) {
-  if (confirmation?.coordinatedBasket) return Math.round((Number(confirmation.completedAmount || 0) + Number(confirmation.remainingAmount || 0)) * 100);
+  if (confirmation?.coordinatedBasket) return Number.isSafeInteger(confirmation.totalAmountPesewas) ? confirmation.totalAmountPesewas : Math.round((Number(confirmation.completedAmount || 0) + Number(confirmation.remainingAmount || 0)) * 100);
   return Number(confirmation?.sale?.totalAmountPesewas) || Math.round(Number(confirmation?.sale?.totalAmount || 0) * 100);
 }
 
@@ -869,11 +869,25 @@ async function confirmSale() {
     // Do not infer the route from the cart or listeners. This read-only server
     // preflight is the authority for approval, count and provisional status.
     const savedCoordinator = getSavedCoordinatedBasket();
-    // Recovery never reconstitutes a quote from the mutable browser cart. The
-    // saved server response is shown as-is; Confirm later sends only attempt
-    // identity plus the payment confirmation.
+    // Recovery refreshes only the server-saved basket. The browser never
+    // supplies replacement lines for a partial checkout.
     const recoveredCoordinator = savedCoordinator && savedCoordinator.status !== "completed" && savedCoordinator.response?.groups?.length
-      ? savedCoordinator.response : null;
+      ? await refreshSavedCoordinatedBasket() : null;
+    if (recoveredCoordinator?.status === "completed") {
+      saleCart = []; pendingCheckoutQuote = null; openRecoveredCoordinatedReceipt(); return;
+    }
+    if (recoveredCoordinator?.status === "cancelled") {
+      clearSavedCoordinatedBasket(); saleCart = []; pendingCheckoutQuote = null;
+      renderSales("This saved checkout was cancelled. Start a new sale only after checking that no payment remains outstanding."); return;
+    }
+    if (recoveredCoordinator) {
+      selectedSalePaymentMethod = ({ cash: "Cash", mobile_money: "MoMo", cash_mobile_money: "Cash + MoMo", card: "Card" })[recoveredCoordinator.paymentMethod] || "Cash";
+      const priorPayment = recoveredCoordinator.payment || recoveredCoordinator.previousPayment;
+      if (priorPayment) paymentDraft = {
+        cashReceived: String(priorPayment.cashReceivedPesewas / 100),
+        momoAmount: String(priorPayment.momoAppliedPesewas / 100)
+      };
+    }
     const routing = recoveredCoordinator ? null : await quoteBasketCheckout(saleCart, selectedSalePaymentMethod);
     const coordinatorResult = routing?.route === "coordinated" ? await quoteCoordinatedBasket(saleCart, selectedSalePaymentMethod) : null;
     const resolvedRoute = recoveredCoordinator ? "coordinated" : (coordinatorResult?.response?.route || routing?.route);
@@ -991,7 +1005,7 @@ async function recordSale() {
     // These are known non-commits. Re-run the read-only authoritative quote and
     // show a new confirmation; unknown/partial outcomes remain on their saved
     // attempt and can never take this path.
-    refreshConfirmation = /Prices, taxes, stock, or eligibility changed before this sale was submitted|Prices or taxes changed before this sale was submitted|Selling details changed\. Review the refreshed checkout/i.test(message);
+    refreshConfirmation = !pendingCheckoutQuote?.coordinatedBasket && /Prices, taxes, stock, or eligibility changed before this sale was submitted|Prices or taxes changed before this sale was submitted|Selling details changed\. Review the refreshed checkout/i.test(message);
     if (refreshConfirmation) pendingCheckoutQuote = null;
     setSaleProcessing(false);
     logAppError("Sale completion failed", error);

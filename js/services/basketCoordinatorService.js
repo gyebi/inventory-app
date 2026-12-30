@@ -74,9 +74,42 @@ export async function quoteCoordinatedBasket(cart, paymentMethod, payment = unde
     // A status transition can make a just-preflighted mixed basket ordinary.
     // This is an explicit server route result, not a generic-error fallback.
     if (["legacy", "opening", "provisional"].includes(response.route)) return { response };
-    return save({ ...attempt, id: response.id, version: response.version, status: response.status, cart: response.items || wireItems(cart), paymentMethod: response.paymentMethod, ...(response.payment ? { payment: response.payment } : {}), response });
+    return save({ ...attempt, id: response.id, version: response.version, status: response.status, cart: response.items || wireItems(cart), paymentMethod: response.paymentMethod, payment: response.payment || null, response });
   } catch (error) { throw errorFor(error); }
 }
+function validateRecoveredAttempt(response, id) {
+  if (response?.capability !== "coordinated-basket-receipt/v1" || response.protocolVersion !== COORDINATED_BASKET_PROTOCOL_VERSION ||
+      response.id !== id || !Number.isSafeInteger(response.version) || response.version < 1 ||
+      !ATTEMPT_STATUSES.has(response.status) || !Array.isArray(response.items) || !Array.isArray(response.groups) || !response.groups.length) {
+    throw new Error("The saved checkout response is incomplete. Preserve the attempt reference and ask an Admin to review it.");
+  }
+  return response;
+}
+
+export async function refreshSavedCoordinatedBasket() {
+  const attempt = load();
+  if (!attempt?.id || attempt.recoveryError) throw createAppError(attempt?.recoveryError || "Recover the saved checkout before continuing.", { code: "basket/missing-attempt", source: ERROR_FLAGS.SOURCE_VALIDATION });
+  const fixture = browserTestCoordinator();
+  try {
+    // First fetch this exact owner's attempt. Its current version and cart are
+    // authoritative even when this browser missed a renewal in another tab.
+    const lookup = { protocolVersion: COORDINATED_BASKET_PROTOCOL_VERSION, attemptId: attempt.id };
+    const recovered = fixture?.discover ? await fixture.discover(lookup)
+      : /** @type {any} */ ((await httpsCallable(functions, "getCoordinatedBasketAttempts")(lookup)).data)?.attempts || [];
+    const current = recovered.find((entry) => entry.id === attempt.id);
+    if (!current) throw new Error("This saved checkout could not be recovered. Preserve its reference and ask an Admin to review it.");
+    validateRecoveredAttempt(current, attempt.id);
+    save({ ...attempt, id: current.id, version: current.version, status: current.status, cart: current.items, paymentMethod: current.paymentMethod, payment: current.payment || null, response: current });
+    if (["completed", "cancelled"].includes(current.status)) return current;
+    const request = { protocolVersion: COORDINATED_BASKET_PROTOCOL_VERSION, attemptId: current.id, version: current.version, refreshSaved: true };
+    const response = /** @type {any} */ (fixture?.quote ? await fixture.quote(request)
+      : (await httpsCallable(functions, "quoteCoordinatedBasket")(request)).data);
+    validateRecoveredAttempt(response, attempt.id);
+    save({ ...attempt, id: response.id, version: response.version, status: response.status, cart: response.items, paymentMethod: response.paymentMethod, payment: response.payment || null, response });
+    return response;
+  } catch (error) { throw errorFor(error); }
+}
+
 export async function confirmCoordinatedBasketPayment(paymentMethod, payment) {
   const attempt = load();
   if (attempt?.recoveryError) throw createAppError(attempt.recoveryError, { code: "basket/invalid-saved-attempt", source: ERROR_FLAGS.SOURCE_VALIDATION });
@@ -87,7 +120,7 @@ export async function confirmCoordinatedBasketPayment(paymentMethod, payment) {
     const response = /** @type {any} */ (fixture?.confirm
       ? await fixture.confirm(request)
       : (await httpsCallable(functions, "confirmCoordinatedBasket")(request)).data);
-    const saved = save({ ...attempt, version: response.version, status: response.status, paymentMethod: response.paymentMethod, ...(response.payment ? { payment: response.payment } : {}), response });
+    const saved = save({ ...attempt, version: response.version, status: response.status, paymentMethod: response.paymentMethod, payment: response.payment || null, response });
     return saved;
   } catch (error) { throw errorFor(error); }
 }
@@ -100,7 +133,7 @@ export async function submitCoordinatedBasket() {
     const response = /** @type {any} */ (fixture?.submit
       ? await fixture.submit(actionPayload(attempt))
       : (await httpsCallable(functions, "submitCoordinatedBasket")(actionPayload(attempt))).data);
-    return save({ ...attempt, version: response.version, status: response.status, cart: response.items || attempt.cart, paymentMethod: response.paymentMethod, ...(response.payment ? { payment: response.payment } : {}), response });
+    return save({ ...attempt, version: response.version, status: response.status, cart: response.items || attempt.cart, paymentMethod: response.paymentMethod, payment: response.payment || null, response });
   } catch (error) { throw errorFor(error); }
 }
 export async function cancelCoordinatedBasket() {
@@ -123,7 +156,7 @@ export async function discoverCoordinatedBaskets() {
       ? await fixture.discover({ protocolVersion: COORDINATED_BASKET_PROTOCOL_VERSION })
       : /** @type {any} */ ((await httpsCallable(functions, "getCoordinatedBasketAttempts")({ protocolVersion: COORDINATED_BASKET_PROTOCOL_VERSION })).data)?.attempts || [];
     const attempt = attempts[0];
-    if (attempt) save({ id: attempt.id, version: attempt.version, status: attempt.status, paymentMethod: attempt.paymentMethod, ...(attempt.payment ? { payment: attempt.payment } : {}), cart: attempt.items || attempt.groups.flatMap((group) => group.items || []), response: attempt });
+    if (attempt) save({ id: attempt.id, version: attempt.version, status: attempt.status, paymentMethod: attempt.paymentMethod, payment: attempt.payment || null, cart: attempt.items || attempt.groups.flatMap((group) => group.items || []), response: attempt });
     return attempts;
   } catch (error) { throw errorFor(error); }
 }

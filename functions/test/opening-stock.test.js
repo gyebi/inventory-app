@@ -212,6 +212,8 @@ test("Admin reconciliation uses only the physical count and audits legacy receip
   const audit = documents.get("openingStockReconciliations/water");
   assert.equal(audit.receiptQuantitiesAddedToBalance, false);
   assert.equal(audit.physicalCountInferredFromCatalog, false);
+  assert.deepEqual(audit.sourceBoundary.supersededReceiptIds, ["legacy-receipt"]);
+  assert.equal(audit.sourceBoundary.reconciliationRequestId, documents.get("openingStockProducts/water").reconciliationId);
   assert.equal(audit.anomalySummary.saleRecords, 1);
   assert.equal(documents.get("stockReceipts/legacy-receipt").quantityReceived, 60);
   assert.equal(documents.get("sales/legacy-sale").actualQtySold, 9);

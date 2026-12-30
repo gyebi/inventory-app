@@ -32,6 +32,8 @@ const defaultState = {
   suppliers: [],
   stockReceipts: [],
   stockAdjustments: [],
+  openingStockReconciliations: [],
+  legacyInventoryIssues: [],
   priceChanges: [],
   supplierPayments: [],
 
@@ -84,6 +86,14 @@ if (!state.stockReceipts) {
 
 if (!Array.isArray(state.stockAdjustments)) {
   state.stockAdjustments = [];
+}
+
+if (!Array.isArray(state.openingStockReconciliations)) {
+  state.openingStockReconciliations = [];
+}
+
+if (!Array.isArray(state.legacyInventoryIssues)) {
+  state.legacyInventoryIssues = [];
 }
 
 if (!Array.isArray(state.priceChanges)) {
