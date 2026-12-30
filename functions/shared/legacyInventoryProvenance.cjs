@@ -56,7 +56,7 @@ function isApprovedOpeningDelivery(receipt, requests) {
  * treating them as sellable batches.
  */
 function deriveLegacyInventorySources({
-  productId,
+  productId = "",
   receipts = [],
   openingBalance = null,
   reconciliation = null,
@@ -130,7 +130,7 @@ function deriveLegacyInventorySources({
   return result;
 }
 
-module.exports = { deriveLegacyInventorySources };
+
 
 
 // Called only for an allocation whose batch is explicitly superseded.
@@ -163,5 +163,7 @@ function isSupersededHistoricalAllocation(movement, reconciliation) {
   return boundary !== null && recorded !== null && recorded < boundary;
 }
 
-module.exports.isSupersededHistoricalAllocation =
-  isSupersededHistoricalAllocation;
+module.exports = {
+  deriveLegacyInventorySources,
+  isSupersededHistoricalAllocation
+};
