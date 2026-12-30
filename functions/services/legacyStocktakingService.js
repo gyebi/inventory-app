@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { deriveLegacyInventorySources, isSupersededHistoricalAllocation } = require("../shared/legacyInventoryProvenance.cjs");
 
 const STOCK_ROLES = new Set(["admin", "manager", "storekeeper"]);
 const REVIEW_ROLES = new Set(["admin", "manager"]);
@@ -74,30 +75,52 @@ function createLegacyStocktakingService({ db, FieldValue, HttpsError, now = () =
   };
 
   async function legacyAvailability(transaction, productId) {
-    const [receipts, sales, adjustments, openingBalance] = await Promise.all([
+    const [receipts, sales, adjustments, openingBalance, reconciliation, openingSetup, receiptRequests] = await Promise.all([
       transaction.get(db.collection("stockReceipts").where("productId", "==", productId)),
       transaction.get(db.collection("sales")),
       transaction.get(db.collection("stockAdjustments").where("productId", "==", productId)),
-      transaction.get(db.collection("openingStockBalances").doc(productId))
+      transaction.get(db.collection("openingStockBalances").doc(productId)),
+      transaction.get(db.collection("openingStockReconciliations").doc(productId)),
+      transaction.get(db.collection("openingStockProducts").doc(productId)),
+      transaction.get(db.collection("openingStockReceiptRequests").where("productId", "==", productId))
     ]);
+    const sources = deriveLegacyInventorySources({
+      productId,
+      receipts: receipts.docs.map((entry) => ({ id: entry.ref.path.split("/").pop(), ...(entry.data() || {}) })),
+      openingBalance: openingBalance.exists ? openingBalance.data() : null,
+      reconciliation: reconciliation.exists ? reconciliation.data() : null,
+      openingSetup: openingSetup.exists ? openingSetup.data() : null,
+      receiptRequests: receiptRequests.docs.map((entry) => ({ id: entry.ref.path.split("/").pop(), ...(entry.data() || {}) }))
+    });
+    if (sources.issues.length) fail("failed-precondition", "Reconciled inventory provenance needs review before adjusting stock.");
     const batches = new Map();
-    receipts.docs.forEach((entry) => {
-      const receipt = entry.data() || {};
+    sources.activeReceipts.forEach((receipt) => {
       if (receipt.batchId) batches.set(receipt.batchId, { id: receipt.batchId, quantity: integer(Number(receipt.quantityReceived || 0), "receipt quantity", { min: 0 }), expiryDate: receipt.expiryDate || "", receivedAt: receipt.receivedAt || "" });
     });
     // Opening balances are inventory provenance records, not receipts. They
     // deliberately have no supplier, cost, or expiry invented for them.
     if (openingBalance.exists) {
-      (openingBalance.data()?.batches || []).forEach((batch) => {
+      sources.openingBatches.forEach((batch) => {
         if (batch?.id) batches.set(batch.id, { id: batch.id, quantity: integer(Number(batch.baseQuantity || 0), "opening balance quantity", { min: 0 }), expiryDate: "", receivedAt: "" });
       });
     }
-    const deduct = (allocation) => {
+    const historicalBatchIds = new Set(sources.historicalReceipts.map((entry) => entry.batchId));
+    const deduct = (allocation, movement) => {
+      if (historicalBatchIds.has(allocation?.batchId)) {
+        const audit = reconciliation.exists ? reconciliation.data() : null;
+        if (isSupersededHistoricalAllocation(movement, audit)) return;
+        fail("failed-precondition", "An allocation against superseded stock is later than, or cannot be placed before, the confirmed count. Review its history before continuing.");
+      }
       const batch = batches.get(allocation.batchId);
       if (batch) batch.quantity -= integer(Number(allocation.quantity ?? allocation.baseQuantity ?? 0), "allocation quantity", { min: 0 });
     };
-    sales.docs.forEach((entry) => (entry.data()?.items || []).forEach((item) => (item.batchAllocations || []).forEach(deduct)));
-    adjustments.docs.forEach((entry) => { const adjustment = entry.data() || {}; if (adjustment.effectDirection !== "increase") (adjustment.batchAllocations || []).forEach(deduct); });
+    sales.docs.forEach((entry) => {
+      const movement = entry.data() || {};
+      (movement.items || []).forEach((item) =>
+        (item.batchAllocations || []).forEach((allocation) =>
+          deduct(allocation, movement)));
+    });
+    adjustments.docs.forEach((entry) => { const adjustment = entry.data() || {}; if (adjustment.effectDirection !== "increase") (adjustment.batchAllocations || []).forEach((allocation) => deduct(allocation, adjustment)); });
     const values = [...batches.values()];
     if (values.some((batch) => batch.quantity < 0)) fail("failed-precondition", "Existing receipt allocations cannot be reconciled. Repair the affected legacy history before adjusting this product.");
     return values;

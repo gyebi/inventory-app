@@ -28,6 +28,9 @@ const {
 
 function renderReceiveStock(error = "", suppliedValues = {}) {
   ensureStockState();
+  const reconciliationRequired = (state.openingStockProducts || [])
+    .map((setup) => ({ setup, product: state.products.find((product) => product.id === setup.productId) }))
+    .filter(({ setup, product }) => setup.status === "unverified" && Number(product?.quantity || 0) > 0);
 
   if (state.products.length === 0) {
     renderPage(`
@@ -65,6 +68,7 @@ function renderReceiveStock(error = "", suppliedValues = {}) {
 
       ${error ? `<div class="message error">${escapeHtml(error)}</div>` : ""}
       ${renderSecureModeNotice()}
+      ${reconciliationRequired.length ? `<div class="message error"><strong>Reconciliation required before receiving</strong><br>${reconciliationRequired.map(({ product }) => escapeHtml(product?.name || "Recorded-stock product")).join(", ")} has recorded legacy stock while Opening Stock is unverified. This purchase has <strong>not</strong> been saved. An active Admin must use <strong>Opening Stock → Reconciliation required</strong> and select <strong>Reconcile product</strong>. <button type="button" onclick="navigate('openingStock')">Open Opening Stock</button></div>` : ""}
 
       <div class="form-column panel purchase-form">
         <div class="form-row">

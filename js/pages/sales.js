@@ -4,7 +4,7 @@ import { createSale, getCheckoutConfirmation } from "../services/salesService.js
 import { getUnresolvedSecureCheckout } from "../services/secureCheckoutService.js";
 import { getUnresolvedOpeningStockCheckout } from "../services/openingStockCheckoutService.js";
 import { checkProvisionalOpeningStockEligibility, getUnresolvedProvisionalOpeningStockCheckout } from "../services/provisionalOpeningStockCheckoutService.js";
-import { buildCombinedReceipt, cancelCoordinatedBasket, clearSavedCoordinatedBasket, confirmCoordinatedBasketPayment, discoverCoordinatedBaskets, getSavedCoordinatedBasket, quoteBasketCheckout, quoteCoordinatedBasket, submitCoordinatedBasket } from "../services/basketCoordinatorService.js";
+import { buildCombinedReceipt, cancelCoordinatedBasket, clearSavedCoordinatedBasket, confirmCoordinatedBasketPayment, discoverCoordinatedBaskets, getSavedCoordinatedBasket, quoteBasketCheckout, quoteCoordinatedBasket, refreshSavedCoordinatedBasket, submitCoordinatedBasket } from "../services/basketCoordinatorService.js";
 import { getUnresolvedLegacyCheckout, submitLegacyCheckout } from "../services/legacyCheckoutService.js";
 import { checkLegacyPosPrice, initializeLegacyProductPrice } from "../services/legacyPriceInitializationService.js";
 import { logAppError, toUserMessage } from "../utils/errorUtils.js";
@@ -52,6 +52,10 @@ function restoreSalesFocus(focus) {
 
 function openingStockSetup(productId) {
   return (state.openingStockProducts || []).find((setup) => setup.productId === productId && setup.status === "unverified") || null;
+}
+
+function openingStockReconciliationRequired(product) {
+  return Boolean(product && openingStockSetup(product.id) && Number(product.quantity || 0) > 0);
 }
 
 function supportsBulkSelling(product) {
@@ -428,6 +432,7 @@ function renderSales(error = "") {
   }
 
   const products = sortProductsForPresentation(state.products);
+  const reconciliationRequired = products.filter(openingStockReconciliationRequired);
 
   if (!selectedProductId || !products.some((product) => product.id === selectedProductId)) {
     selectedProductId = products[0]?.id || "";
@@ -444,12 +449,12 @@ function renderSales(error = "") {
   if (!supportsBulkSelling(selectedProduct)) selectedSaleUnit = "base";
   const { availableBaseQuantity } = getSaleAvailabilitySummary(selectedProduct, selectedSaleUnit);
   const productCards = sortProductsForPresentation(products
-    .filter((product) => getCommittedBaseQuantity(product) > 0 || openingStockSetup(product.id) || isPotentialProvisionalProduct(product)))
+    .filter((product) => !openingStockReconciliationRequired(product) && (getCommittedBaseQuantity(product) > 0 || openingStockSetup(product.id) || isPotentialProvisionalProduct(product)))
     .map((product) => {
       const price = getSaleUnitPrice(product, selectedSaleUnit);
       const isSelected = product.id === selectedProduct.id;
     return `<button type="button" class="sale-product-card ${isSelected ? "is-selected" : ""}" data-sale-product-search="${escapeHtml(`${product.name} ${product.category || ""}`.toLowerCase())}" onclick="selectSaleProduct('${product.id}')"><strong>${escapeHtml(product.name)}</strong><small>${escapeHtml(product.category || getSaleUnitDisplayLabel(product, selectedSaleUnit))}</small><b>${price > 0 ? app.formatReceiptCurrency(price) : "Price required"}</b></button>`;
-    }).join("");
+    })).join("");
   const localPrinter = localStorage.getItem("receiptPrinterType") === "mpt58";
   const canManagePrinter = hasPermission("manage_settings");
   const printerMessage =
@@ -476,6 +481,7 @@ function renderSales(error = "") {
     ${coordinatedAttempt?.status === "completed" && buildCombinedReceipt(coordinatedAttempt) ? `<div class="message success">A completed coordinated receipt is available on this device. <button type="button" onclick="openRecoveredCoordinatedReceipt()">Open receipt again</button></div>` : ""}
     <div class="sr-only" aria-live="polite">${escapeHtml(salesNotice)}</div>
     ${unresolvedCheckout ? `<div class="message error">A server checkout is awaiting confirmation. Its cart cannot be changed. Use “Review & complete sale” to retry the same server request.</div>` : ""}
+    ${reconciliationRequired.length ? `<div class="message error"><strong>Reconciliation required — POS basket preserved</strong><br>${reconciliationRequired.map((product) => escapeHtml(product.name)).join(", ")} has recorded legacy stock while Opening Stock is unverified. No new sale was committed for that product. An active Admin must use <strong>Opening Stock → Reconciliation required</strong> and choose <strong>Reconcile product</strong>. <button type="button" onclick="navigate('openingStock')">Open Opening Stock</button></div>` : ""}
 
     <div class="sale-panel sale-pos-layout">
       <div class="sale-summary">
@@ -498,7 +504,7 @@ function renderSales(error = "") {
           <select id="productIndex" onchange="selectSaleProduct(this.value)">${options}</select>
         </div>
 
-        ${isPotentialProvisionalProduct(selectedProduct) && !openingStockSetup(selectedProduct.id) ? renderProvisionalEntry(selectedProduct, unresolvedCheckout) : renderSaleEntry(selectedProduct, unresolvedCheckout)}
+        ${openingStockReconciliationRequired(selectedProduct) ? `<div class="message error"><strong>${escapeHtml(selectedProduct.name)} needs reconciliation.</strong><br>This POS basket remains unchanged. An active Admin must use Opening Stock → Reconciliation required → Reconcile product before this item can be sold.</div>` : (isPotentialProvisionalProduct(selectedProduct) && !openingStockSetup(selectedProduct.id) ? renderProvisionalEntry(selectedProduct, unresolvedCheckout) : renderSaleEntry(selectedProduct, unresolvedCheckout))}
       </div>
 
       <div class="sale-cart">
@@ -619,6 +625,11 @@ async function addSaleCartItem(retry = null) {
 
   if (!product) {
     renderSales("Choose a product before adding it to the sale.");
+    return;
+  }
+
+  if (openingStockReconciliationRequired(product)) {
+    renderSales(`${product.name} has recorded legacy stock while its Opening Stock count is unverified. No sale was committed and your basket was preserved. An active Admin must use Opening Stock → Reconciliation required → Reconcile product.`);
     return;
   }
 
@@ -780,7 +791,7 @@ function setSalePaymentMethod(method) {
 }
 
 function payablePesewas(confirmation) {
-  if (confirmation?.coordinatedBasket) return Math.round((Number(confirmation.completedAmount || 0) + Number(confirmation.remainingAmount || 0)) * 100);
+  if (confirmation?.coordinatedBasket) return Number.isSafeInteger(confirmation.totalAmountPesewas) ? confirmation.totalAmountPesewas : Math.round((Number(confirmation.completedAmount || 0) + Number(confirmation.remainingAmount || 0)) * 100);
   return Number(confirmation?.sale?.totalAmountPesewas) || Math.round(Number(confirmation?.sale?.totalAmount || 0) * 100);
 }
 
@@ -858,11 +869,25 @@ async function confirmSale() {
     // Do not infer the route from the cart or listeners. This read-only server
     // preflight is the authority for approval, count and provisional status.
     const savedCoordinator = getSavedCoordinatedBasket();
-    // Recovery never reconstitutes a quote from the mutable browser cart. The
-    // saved server response is shown as-is; Confirm later sends only attempt
-    // identity plus the payment confirmation.
+    // Recovery refreshes only the server-saved basket. The browser never
+    // supplies replacement lines for a partial checkout.
     const recoveredCoordinator = savedCoordinator && savedCoordinator.status !== "completed" && savedCoordinator.response?.groups?.length
-      ? savedCoordinator.response : null;
+      ? await refreshSavedCoordinatedBasket() : null;
+    if (recoveredCoordinator?.status === "completed") {
+      saleCart = []; pendingCheckoutQuote = null; openRecoveredCoordinatedReceipt(); return;
+    }
+    if (recoveredCoordinator?.status === "cancelled") {
+      clearSavedCoordinatedBasket(); saleCart = []; pendingCheckoutQuote = null;
+      renderSales("This saved checkout was cancelled. Start a new sale only after checking that no payment remains outstanding."); return;
+    }
+    if (recoveredCoordinator) {
+      selectedSalePaymentMethod = ({ cash: "Cash", mobile_money: "MoMo", cash_mobile_money: "Cash + MoMo", card: "Card" })[recoveredCoordinator.paymentMethod] || "Cash";
+      const priorPayment = recoveredCoordinator.payment || recoveredCoordinator.previousPayment;
+      if (priorPayment) paymentDraft = {
+        cashReceived: String(priorPayment.cashReceivedPesewas / 100),
+        momoAmount: String(priorPayment.momoAppliedPesewas / 100)
+      };
+    }
     const routing = recoveredCoordinator ? null : await quoteBasketCheckout(saleCart, selectedSalePaymentMethod);
     const coordinatorResult = routing?.route === "coordinated" ? await quoteCoordinatedBasket(saleCart, selectedSalePaymentMethod) : null;
     const resolvedRoute = recoveredCoordinator ? "coordinated" : (coordinatorResult?.response?.route || routing?.route);
@@ -980,7 +1005,7 @@ async function recordSale() {
     // These are known non-commits. Re-run the read-only authoritative quote and
     // show a new confirmation; unknown/partial outcomes remain on their saved
     // attempt and can never take this path.
-    refreshConfirmation = /Prices, taxes, stock, or eligibility changed before this sale was submitted|Prices or taxes changed before this sale was submitted|Selling details changed\. Review the refreshed checkout/i.test(message);
+    refreshConfirmation = !pendingCheckoutQuote?.coordinatedBasket && /Prices, taxes, stock, or eligibility changed before this sale was submitted|Prices or taxes changed before this sale was submitted|Selling details changed\. Review the refreshed checkout/i.test(message);
     if (refreshConfirmation) pendingCheckoutQuote = null;
     setSaleProcessing(false);
     logAppError("Sale completion failed", error);

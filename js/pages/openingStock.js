@@ -9,6 +9,9 @@ const app = /** @type {any} */ (window).app;
 const { renderPage, state } = app;
 let selectedProductId = "";
 let message = "";
+let reconciliationProductId = "";
+let reconciliationPreview = null;
+let reconciliationAttemptKey = "";
 const reviewDrafts = new Map();
 const reviewErrors = new Map();
 let reviewFocusId = "";
@@ -21,6 +24,7 @@ const pesewas = (value) => {
 };
 const inputValue = (id) => /** @type {HTMLInputElement|HTMLTextAreaElement|null} */ (document.getElementById(id))?.value || "";
 const checked = (id) => /** @type {HTMLInputElement|null} */ (document.getElementById(id))?.checked === true;
+const optionValue = (id) => /** @type {HTMLSelectElement|null} */ (document.getElementById(id))?.value || "";
 
 function renderOpeningStock(error = "") {
   const products = eligible();
@@ -35,7 +39,7 @@ function renderOpeningStock(error = "") {
     <div class="page-title"><h2>◉ Opening Stock</h2><p>Admin-only: enable unverified selling, then count physical stock before normal checkout begins.</p></div>
     ${error ? `<div class="message error">${escapeHtml(error)}</div>` : ""}${message ? `<div class="message success">${escapeHtml(message)}</div>` : ""}
     ${hasPermission("manage_settings") ? `<section class="panel"><h3>Needs review</h3>${needsReview.length ? needsReview.map((entry) => renderProvisionalReview(entry)).join("") : "<p class=\"field-hint\">No provisional product details are awaiting review.</p>"}</section>` : ""}
-    ${reconciliation.length ? `<section class="panel"><h3>Reconciliation required</h3>${reconciliation.map(({ entry, product }) => `<div class="message error"><strong>${escapeHtml(product?.name || entry.productId)}</strong> has recorded legacy stock (${Number(product?.quantity || 0)}) while its Opening Stock count is unverified. Reconcile it separately; no count, receipt, or sale will alter it automatically.</div>`).join("")}</section>` : ""}
+    ${reconciliation.length ? `<section class="panel"><h3>Reconciliation required</h3>${reconciliation.map(({ entry, product }) => `<div class="message error"><strong>${escapeHtml(product?.name || entry.productId)}</strong> has recorded legacy stock (${Number(product?.quantity || 0)}) while its Opening Stock count is unverified. No POS sale, receiving action, or ordinary count was committed for this product. ${state.user?.role === "admin" ? `An active Admin must use <strong>Opening Stock → Reconciliation required</strong>. <button type="button" onclick="openOpeningReconciliation('${escapeHtml(entry.productId)}')">Reconcile ${escapeHtml(product?.name || entry.productId)}</button>` : "Ask an active Admin to use Opening Stock → Reconciliation required."}</div>`).join("")}${renderOpeningReconciliation(reconciliation)}</section>` : ""}
     ${hasPermission("manage_settings") && pendingDeliveries.length ? `<section class="panel"><h3>Verified delivery approvals</h3>${pendingDeliveries.map((entry) => `<div class="card"><strong>${escapeHtml(entry.productName || entry.productId)}</strong><br>${Number(entry.bulkQuantityReceived || 0)} ${escapeHtml(entry.bulkUnit || "bulk")}(s) + ${Number(entry.looseBaseQuantityReceived || 0)} ${escapeHtml(entry.baseUnit || "base unit")} = ${Number(entry.quantityReceived || 0)} ${escapeHtml(entry.baseUnit || "base unit")}<br><small>Pending approval; sellable stock is unchanged.</small><br><button type="button" onclick="approveOpeningReceipt('${escapeHtml(entry.requestId || entry.id)}', ${Number(entry.revision)})">Approve delivery</button></div>`).join("")}</section>` : ""}
     ${product ? `<div class="form-column panel">
       <div class="form-row"><label for="openingProduct">Eligible zero-stock legacy product</label><select id="openingProduct" onchange="selectOpeningProduct(this.value)">${products.map((entry) => `<option value="${escapeHtml(entry.id)}" ${entry.id === product.id ? "selected" : ""}>${escapeHtml(entry.name)}</option>`).join("")}</select></div>
@@ -57,6 +61,30 @@ function renderOpeningStock(error = "") {
     reviewFocusId = "";
     requestAnimationFrame(() => document.getElementById(focusId)?.focus());
   }
+}
+
+function reconciliationTarget(entries) {
+  return entries.find(({ entry }) => entry.productId === reconciliationProductId) || null;
+}
+
+function renderOpeningReconciliation(entries) {
+  const target = reconciliationTarget(entries);
+  if (!target || state.user?.role !== "admin") return "";
+  const { entry: setup, product } = target;
+  const receipts = (state.stockReceipts || []).filter((receipt) => receipt.productId === product.id)
+    .sort((left, right) => String(left.id).localeCompare(String(right.id)));
+  const preview = reconciliationPreview?.productId === product.id ? reconciliationPreview : null;
+  const bulkEnabled = setup.bulkEnabled !== false && Boolean(setup.bulkUnit) && Number(setup.unitsPerBulk) >= 1;
+  return `<div class="card" id="opening-reconciliation-form"><h4>Reconcile ${escapeHtml(product.name || product.id)}</h4>
+    <p>This resolves a legacy balance conflict. The <strong>current physical count</strong> becomes the one verified balance. Existing receipts and sales remain untouched; receipt quantities are never added again and sales records are not treated as proof of stock movement.</p>
+    <dl class="review-summary"><dt>Recorded catalog balance</dt><dd>${Number(product.quantity)} ${escapeHtml(setup.baseUnit)}</dd><dt>Approved packaging</dt><dd>${escapeHtml(setup.baseUnit)}${bulkEnabled ? ` · ${Number(setup.unitsPerBulk)} per ${escapeHtml(setup.bulkUnit)}` : " · individual only"}</dd></dl>
+    <label><input id="reconciliation-packaging-verified" type="checkbox"> I have verified the approved packaging shown above against the product.</label>
+    <div class="form-row"><label for="reconciliation-physical-count">Current physical count (${escapeHtml(setup.baseUnit)})</label><input id="reconciliation-physical-count" type="number" min="0" step="1" value="${preview ? Number(preview.physicalBaseQuantity) : ""}"><small>Count what is physically present now. Do not derive this from the catalog balance or receipts.</small></div>
+    <div class="form-row"><label for="reconciliation-explanation">Why does this legacy balance need reconciliation?</label><textarea id="reconciliation-explanation" rows="3" maxlength="4000" placeholder="Explain the historical mismatch and the physical-count evidence.">${escapeHtml(preview?.explanation || "")}</textarea></div>
+    <h5>Receipt audit decisions</h5>${receipts.length ? receipts.map((receipt) => `<div class="form-row"><label for="reconciliation-receipt-${escapeHtml(receipt.id)}">${escapeHtml(receipt.invoiceNumber || receipt.purchaseId || receipt.id)} · ${escapeHtml(receipt.receivedAt || receipt.createdAt || "completion time unavailable")}</label><select id="reconciliation-receipt-${escapeHtml(receipt.id)}"><option value="">Choose audit decision</option><option value="true" ${preview?.receiptDecisions?.find((entry) => entry.receiptId === receipt.id)?.includedInAudit === true ? "selected" : ""}>Include as historical evidence</option><option value="false" ${preview?.receiptDecisions?.find((entry) => entry.receiptId === receipt.id)?.includedInAudit === false ? "selected" : ""}>Exclude from this explanation</option></select></div>`).join("") : "<p class=\"field-hint\">No stock receipts are recorded for this product.</p>"}
+    <button type="button" onclick="previewOpeningReconciliation('${escapeHtml(product.id)}')">Show before/after preview</button>
+    ${preview ? `<section class="message success"><strong>Preview — not committed</strong><br>Before: ${Number(preview.before.recordedProductQuantity)} ${escapeHtml(setup.baseUnit)} recorded. After: ${Number(preview.after.verifiedCurrentBalance)} ${escapeHtml(setup.baseUnit)} verified from the physical count. Receipt quantities will not be added. ${Number(preview.anomalySummary.saleRecords || 0)} sale record(s) remain audit anomalies, not proof of sales.<br><button type="button" onclick="confirmOpeningReconciliation('${escapeHtml(product.id)}')">Confirm reconciliation atomically</button></section>` : ""}
+  </div>`;
 }
 
 function reviewDraft(entry) {
@@ -135,6 +163,68 @@ async function confirmOpeningCount() {
 async function cancelOpeningCount() {
   const setup = activeSetup();
   try { await call("cancelOpeningStockCount", { productId: selectedProductId, expectedRevision: setup?.revision }); message = "Count abandoned. Unverified selling resumed; stock was not changed."; renderOpeningStock(); } catch (error) { renderOpeningStock(toUserMessage(error, "Unable to abandon the physical count.")); }
+}
+function openOpeningReconciliation(productId) {
+  reconciliationProductId = productId;
+  reconciliationPreview = null;
+  reconciliationAttemptKey = "";
+  message = "Review the physical count and every historical receipt decision before previewing this reconciliation.";
+  renderOpeningStock();
+  requestAnimationFrame(() => document.getElementById("opening-reconciliation-form")?.scrollIntoView({ block: "start" }));
+}
+function reconciliationPayload(productId) {
+  const product = state.products.find((entry) => entry.id === productId);
+  const setup = setupFor(productId);
+  if (!product || !setup) throw new Error("This product changed. Reload Opening Stock → Reconciliation required.");
+  if (!checked("reconciliation-packaging-verified")) throw new Error("Verify the approved packaging before previewing reconciliation.");
+  const physicalBaseQuantity = Number(inputValue("reconciliation-physical-count"));
+  if (!Number.isSafeInteger(physicalBaseQuantity) || physicalBaseQuantity < 0) throw new Error("Enter the current physical count as a whole number of base units.");
+  const explanation = inputValue("reconciliation-explanation").trim();
+  const receipts = (state.stockReceipts || []).filter((receipt) => receipt.productId === productId);
+  const receiptDecisions = receipts.map((receipt) => {
+    const raw = optionValue(`reconciliation-receipt-${receipt.id}`);
+    if (raw !== "true" && raw !== "false") throw new Error(`Choose an audit decision for receipt ${receipt.invoiceNumber || receipt.purchaseId || receipt.id}.`);
+    return { receiptId: receipt.id, includedInAudit: raw === "true" };
+  });
+  const bulkEnabled = setup.bulkEnabled !== false && Boolean(setup.bulkUnit) && Number(setup.unitsPerBulk) >= 1;
+  return {
+    productId, expectedSetupRevision: Number(setup.revision), expectedProductQuantity: Number(product.quantity),
+    packaging: { baseUnit: setup.baseUnit, bulkEnabled, bulkUnit: bulkEnabled ? setup.bulkUnit : null, unitsPerBulk: bulkEnabled ? Number(setup.unitsPerBulk) : null },
+    physicalBaseQuantity, receiptDecisions, explanation
+  };
+}
+async function previewOpeningReconciliation(productId) {
+  try {
+    const preview = /** @type {any} */ (await call("previewOpeningStockReconciliation", reconciliationPayload(productId)));
+    reconciliationPreview = { ...preview, productId };
+    reconciliationAttemptKey = "";
+    message = "Preview loaded. Review the before/after balance, then confirm once.";
+    renderOpeningStock();
+  } catch (error) {
+    reconciliationPreview = null;
+    renderOpeningStock(toUserMessage(error, error?.message || "No reconciliation was committed. Refresh the product and try again."));
+  }
+}
+async function confirmOpeningReconciliation(productId) {
+  if (!reconciliationPreview?.previewFingerprint) { renderOpeningStock("Show a current before/after preview before confirming reconciliation."); return; }
+  try {
+    const key = reconciliationAttemptKey || `opening-reconciliation-${crypto.randomUUID().replaceAll("-", "")}`;
+    reconciliationAttemptKey = key;
+    const result = /** @type {any} */ (await call("confirmOpeningStockReconciliation", {
+      ...reconciliationPayload(productId), idempotencyKey: key,
+      expectedPreviewFingerprint: reconciliationPreview.previewFingerprint
+    }));
+    reconciliationPreview = null;
+    reconciliationAttemptKey = "";
+    message = `Reconciliation committed. ${Number(result?.reconciliation?.physicalBaseQuantity || 0)} verified ${setupFor(productId)?.baseUnit || "base units"}; historical receipts and sales were preserved.`;
+    renderOpeningStock();
+  } catch (error) {
+    const code = String(error?.code || "").replace(/^functions\//, "");
+    const uncertain = ["unavailable", "deadline-exceeded", "resource-exhausted", "network-request-failed"].includes(code);
+    renderOpeningStock(uncertain
+      ? "The reconciliation outcome is uncertain. Do not create a new confirmation; retry the same Reconciliation required action after reconnecting."
+      : toUserMessage(error, error?.message || "No reconciliation was committed. Refresh the preview before trying again."));
+  }
 }
 function captureReviewDraft(productId) {
   const prefix = `review-${productId}`;
@@ -282,6 +372,9 @@ globalWindow.saveOpeningSetup = saveOpeningSetup;
 globalWindow.startOpeningCount = startOpeningCount;
 globalWindow.confirmOpeningCount = confirmOpeningCount;
 globalWindow.cancelOpeningCount = cancelOpeningCount;
+globalWindow.openOpeningReconciliation = openOpeningReconciliation;
+globalWindow.previewOpeningReconciliation = previewOpeningReconciliation;
+globalWindow.confirmOpeningReconciliation = confirmOpeningReconciliation;
 globalWindow.toggleReviewBulk = toggleReviewBulk;
 globalWindow.updateReviewLabels = updateReviewLabels;
 globalWindow.saveReviewDraft = saveReviewDraft;

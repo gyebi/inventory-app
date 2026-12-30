@@ -88,6 +88,8 @@ function renderInventory() {
     const unverifiedStock = isV2 ? 0 : getBatchesByProductId(p.id)
       .filter((batch) => batch.inventoryStatus === "unverified")
       .reduce((sum, batch) => sum + Number(batch.quantity || 0), 0);
+    const reconciliationIssues = isV2 ? [] : (state.legacyInventoryIssues || [])
+      .filter((issue) => issue.productId === p.id);
     const nextExpiry = activeBatches
       .map((batch) => parseExpiryDate(batch.expiryDate))
       .filter(Boolean)
@@ -108,6 +110,7 @@ function renderInventory() {
           <div><strong>Conversion</strong><span>1 ${escapeHtml(p.bulkUnit || "bulk")} = ${physicalStock.unitsPerBulk} ${escapeHtml(p.baseUnit || "base")}(s)</span></div>
           <div><strong>Expired stock</strong><span>${getExpiredStockQuantity(p.id)} ${escapeHtml(p.baseUnit || "base unit")}(s)</span></div>
           ${unverifiedStock ? `<div><strong>Unverified stocktake surplus</strong><span>${unverifiedStock} ${escapeHtml(p.baseUnit || "base unit")}(s) — not sellable until reconciled</span></div>` : ""}
+          ${reconciliationIssues.length ? `<div><strong>Reconciliation source review required</strong><span>${escapeHtml(reconciliationIssues[0].message || "Inventory provenance is incomplete.")} Not sellable until resolved.</span></div>` : ""}
           <div><strong>Active / expired batches</strong><span>${activeBatches.length} / ${expiredBatches.length}</span></div>
           <div><strong>Next expiry</strong><span>${nextExpiry ? nextExpiry.toLocaleDateString() : "N/A"}</span></div>
           <div><strong>Base cost / selling</strong><span>${formatOptionalCurrency(p.costPrice)} / ${formatOptionalCurrency(getProductSellingPrice(p))}</span></div>

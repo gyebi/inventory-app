@@ -186,6 +186,18 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Reconciliation records retain legacy anomalies and evidence, but their
+    // conclusions are server-owned. A browser can never manufacture a new
+    // opening balance or edit the historical audit.
+    match /openingStockReconciliations/{productId} {
+      allow read: if hasUserProfile();
+      allow write: if false;
+    }
+
+    match /openingStockReconciliationRequests/{requestId} {
+      allow read, write: if false;
+    }
+
     // Cashiers may read the current provisional defaults they need to submit a
     // sale; detailed revision/review audit records are reviewer-only. All
     // writes remain callable-only.

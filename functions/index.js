@@ -455,6 +455,14 @@ exports.confirmOpeningStockCount = onCall(
   { cors: ALLOWED_ORIGINS },
   async (request) => openingStockService.confirmCount(request)
 );
+exports.previewOpeningStockReconciliation = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => openingStockService.previewReconciliation(request)
+);
+exports.confirmOpeningStockReconciliation = onCall(
+  { cors: ALLOWED_ORIGINS },
+  async (request) => openingStockService.confirmReconciliation(request)
+);
 
 exports.submitVerifiedOpeningStockReceipt = onCall(
   { cors: ALLOWED_ORIGINS },
